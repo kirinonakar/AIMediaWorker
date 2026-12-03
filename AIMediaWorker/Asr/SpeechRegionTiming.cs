@@ -128,6 +128,15 @@ internal static class SpeechRegionTiming
                 var latestEnd = Math.Max(start + 1, end - (limit - index - 1));
                 cue.StartMicroseconds = Math.Min(Math.Max(cueStart, previousEnd), latestEnd - 1);
                 cue.EndMicroseconds = Math.Clamp(cueEnd, cue.StartMicroseconds + 1, latestEnd);
+                // A transcription or a padded activity offset may begin in silence.
+                // Only advance the start when the same cue still contains detected audio.
+                foreach (var region in local)
+                {
+                    if (region.End <= cue.StartMicroseconds) continue;
+                    if (region.Start > cue.StartMicroseconds && region.Start < cue.EndMicroseconds)
+                        cue.StartMicroseconds = region.Start;
+                    break;
+                }
                 previousEnd = cue.EndMicroseconds;
             }
         }

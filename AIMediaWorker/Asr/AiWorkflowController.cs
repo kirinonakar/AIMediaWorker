@@ -538,6 +538,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 ? null
                 : (LiveTranslateLanguages.TryResolve(settings.Asr.Language, out var sourceLanguage) ? sourceLanguage : null))
         {
+            AsrRuntimeDirectory = AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory),
             Diagnostic = message => _ = AppLog.WriteAsync("info", "asr", "GEMINI_LIVE_DIAGNOSTIC", message)
         };
         var service = new GeminiLiveSubtitleService();

@@ -12,6 +12,7 @@ public sealed class GeminiLiveCueAssembler
     private readonly List<string> _source = [];
     private readonly StringBuilder _translation = new();
     private readonly List<(SubtitleCue Cue, long? Start, long? End)> _completed = [];
+    private readonly List<SubtitleCue> _sourceCues = [];
     private readonly List<(long Start, long End)> _voiceRegions = [];
     private string _interim = string.Empty;
     private long? _interimStart;
@@ -93,6 +94,7 @@ public sealed class GeminiLiveCueAssembler
         var translation = _translation.ToString();
         _translation.Clear();
         _translationFinished = false;
+        var hasOriginal = source.Length > 0;
         if (source.Length == 0)
         {
             // The translate model can emit only the translated transcript; keep the
@@ -109,15 +111,20 @@ public sealed class GeminiLiveCueAssembler
             Source = SubtitleCueSource.AutomaticSpeechRecognition
         };
         _completed.Add((cue, start, end));
+        if (hasOriginal) _sourceCues.Add(cue);
     }
 
     public IReadOnlyList<SubtitleCue> FinishChunk(
-        long durationMicroseconds, IReadOnlyList<(long Start, long End)> speechRegions)
+        long durationMicroseconds, IReadOnlyList<(long Start, long End)> speechRegions,
+        Func<string, IReadOnlyList<AsrWord>?>? alignSource = null)
     {
         CompleteTurn();
         SpeechRegionTiming.Align(_completed, _voiceRegions, speechRegions, durationMicroseconds);
+        if (alignSource is not null && _sourceCues.Count > 0)
+            GeminiLiveCueStartAlignment.Refine(_sourceCues, alignSource);
         var cues = _completed.Select(item => item.Cue).ToArray();
         _completed.Clear();
+        _sourceCues.Clear();
         _voiceRegions.Clear();
         _activityStart = null;
         return cues;

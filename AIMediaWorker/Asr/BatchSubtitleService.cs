@@ -109,8 +109,10 @@ public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translat
         GeminiLiveSubtitleOptions options, SubtitleTrack track, CancellationToken cancellationToken)
     {
         var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(settings.Asr.CrispAsrRuntimeDirectory) ?? "ffmpeg";
+        var runtimeDirectory = AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory);
         var service = new GeminiLiveSubtitleService();
-        await foreach (var cue in service.TranscribeAsync(ffmpeg, path, null, 0, null, options, null,
+        await foreach (var cue in service.TranscribeAsync(ffmpeg, path, null, 0, null,
+            options with { AsrRuntimeDirectory = runtimeDirectory }, null,
             cancellationToken).ConfigureAwait(false))
         {
             if (!string.IsNullOrWhiteSpace(cue.Text)) track.Cues.Add(cue);

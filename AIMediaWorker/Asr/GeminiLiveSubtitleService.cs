@@ -8,6 +8,8 @@ namespace AIMediaWorker.Asr;
 public sealed record GeminiLiveSubtitleOptions(
     string ApiKey, string Model, string TargetLanguageCode, string? SourceLanguageCode)
 {
+    public string? AsrRuntimeDirectory { get; init; }
+
     /// <summary>Optional sink for session diagnostics, such as the application log.</summary>
     public Action<string>? Diagnostic { get; init; }
 }
@@ -191,7 +193,10 @@ public sealed class GeminiLiveSubtitleService
             Volatile.Write(ref expectedDisconnect, 1);
             await client.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
-            var cues = assembler.FinishChunk(BytesToMicroseconds(pcm.Length), regions);
+            var duration = BytesToMicroseconds(pcm.Length);
+            var cues = assembler.FinishChunk(duration, regions, transcript =>
+                GeminiLiveCueStartAlignment.AlignSource(transcript, pcm, duration, options.AsrRuntimeDirectory,
+                    cancellationToken, error => Log($"chunk {chunkStartMicroseconds}: local word alignment unavailable: {error}")));
             foreach (var cue in cues)
             {
                 cue.StartMicroseconds += chunkStartMicroseconds;
