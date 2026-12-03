@@ -9,10 +9,11 @@ public enum AppLanguage { Default, English, Korean, Japanese }
 public enum AsrDevice { Auto, Cpu, Cuda }
 public enum AsrPrecision { Auto, Float32, Float16, BFloat16, Int8 }
 public enum ThinkingLevel { Default, Off, Low, Medium, High, XHigh, Max }
+public enum LiveTranslateMode { LocalLlm, GeminiLiveTranslate }
 
 public sealed class AppSettings
 {
-    public const int CurrentSchemaVersion = 8;
+    public const int CurrentSchemaVersion = 9;
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public PlaybackSettings Playback { get; set; } = new();
     public SubtitleSettings Subtitle { get; set; } = new();
@@ -125,11 +126,17 @@ public sealed class CaptureSettings
 
 public sealed class LlmSettings
 {
+    public const string DefaultGeminiLiveModel = "gemini-4-live-translate";
+
     public string Provider { get; set; } = "Unsloth Desktop";
     public string? Model { get; set; }
     public ThinkingLevel ThinkingLevel { get; set; } = ThinkingLevel.Default;
     public string TranslationLanguage { get; set; } = "English";
     public bool TranslateSubtitles { get; set; }
+    // Live captions either combine the local ASR model with a text LLM, or use
+    // Gemini 4 Live Translate to recognize and translate the audio in one session.
+    public LiveTranslateMode LiveTranslate { get; set; } = LiveTranslateMode.LocalLlm;
+    public string GeminiLiveModel { get; set; } = DefaultGeminiLiveModel;
     public Dictionary<string, List<string>> CachedModels { get; set; } = [];
 }
 

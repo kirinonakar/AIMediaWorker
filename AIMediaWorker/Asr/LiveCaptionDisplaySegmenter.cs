@@ -131,6 +131,5 @@ public static class LiveCaptionDisplaySegmenter
             text.Any(SubtitlePunctuation.IsComma);
     }
 
-    private static string CollapseWhitespace(string text) =>
-        string.Join(' ', text.Split([' ', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+    private static string CollapseWhitespace(string text) => SubtitleTextFlow.CollapseWhitespace(text);
 }

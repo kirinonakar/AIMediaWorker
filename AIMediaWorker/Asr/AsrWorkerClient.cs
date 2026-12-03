@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using AIMediaWorker.Subtitle;
 
 namespace AIMediaWorker.Asr;
 
@@ -397,7 +398,7 @@ public sealed class AsrWorkerClient : IAsrEngine
     private async Task EmitLiveResultAsync(LiveStream stream, float[] samples, long windowStartSample, string eventName, CancellationToken cancellationToken)
     {
         var segments = await TranscribeChunkAsync(samples, 0, SamplesToMicroseconds(windowStartSample), stream.Language, cancellationToken).ConfigureAwait(false);
-        var text = string.Join(" ", segments.Select(segment => segment.Text).Where(text => !string.IsNullOrWhiteSpace(text))).Trim();
+        var text = SubtitleTextFlow.Join(segments.Select(segment => segment.Text));
         if (text.Length == 0) return;
 
         var result = new AsrEvent

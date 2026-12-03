@@ -267,9 +267,16 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             _host.SetStatus(L("AutomaticSubtitlesOpenMedia"));
             return;
         }
-        if (generate && !File.Exists(AsrRuntimePaths.CrispAsrDllPath))
+        var geminiLive = _host.Settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
+        if (generate && !geminiLive && !File.Exists(AsrRuntimePaths.CrispAsrDllPath))
         {
             _host.SetStatus(L("AsrInstallRequiredMessage"));
+            return;
+        }
+        if (generate && geminiLive &&
+            string.IsNullOrWhiteSpace(new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret))
+        {
+            _host.SetStatus(L("GeminiLiveApiKeyMissingMessage"));
             return;
         }
 
@@ -346,9 +353,13 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var audio = AsrAudioTrackSelection.Resolve(source, audioTracks);
         var document = preserveExisting ? _host.Document : new SubtitleDocument();
         var track = document.EnsureTrack("srt");
-        if (string.IsNullOrWhiteSpace(track.Name)) track.Name = "Qwen3-ASR";
+        var useGeminiLive = _host.Settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
+        if (string.IsNullOrWhiteSpace(track.Name)) track.Name = useGeminiLive ? "Gemini 4 Live Translate" : "Qwen3-ASR";
         var generationStart = preserveExisting ? FindGenerationStartMicroseconds(track, startMicroseconds) : Math.Max(0, startMicroseconds);
         var translateGeneratedCues = TranslateEnabled;
+        if (useGeminiLive)
+            return await GenerateGeminiSubtitlesAsync(source, audio, document, track, generationStart,
+                preserveExisting, translateGeneratedCues, token).ConfigureAwait(false);
 
         _host.SetStatus(L("StatusStartingAsr"));
         var settings = _host.Settings;
@@ -465,6 +476,107 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 ? F("StatusTranslated", translatedCountResult)
                 : F("StatusGeneratedSubtitles", track.Cues.Count));
         }, document, token);
+        return !translateGeneratedCues || track.Cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+    }
+
+    /// <summary>
+    /// Generates source and translated cues together from the media audio through
+    /// Gemini Live Translate, replacing the local ASR model and the text LLM step.
+    /// </summary>
+    private async Task<bool> GenerateGeminiSubtitlesAsync(
+        string source,
+        AsrAudioTrackSelection audio,
+        SubtitleDocument document,
+        SubtitleTrack track,
+        long generationStart,
+        bool preserveExisting,
+        bool translateGeneratedCues,
+        CancellationToken token)
+    {
+        var settings = _host.Settings;
+        var apiKey = new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret;
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            _host.SetStatus(L("GeminiLiveApiKeyMissingMessage"));
+            return false;
+        }
+
+        if (!preserveExisting) _host.BindDocument(document);
+        else if (!ReferenceEquals(_host.Document, document)) return false;
+
+        var displayMode = preserveExisting && _host.CurrentSubtitleDisplayMode is { } existingDisplayMode
+            ? existingDisplayMode
+            : translateGeneratedCues ? SubtitleDisplayMode.Translation : SubtitleDisplayMode.Original;
+        _host.SetSubtitleDisplayMode(displayMode, refreshOverlay: false);
+        _host.ShowSubtitlePanel();
+        SetSubtitleGenerationStatus(0);
+        _host.EnableGeneratedSubtitleOverlay();
+
+        var durationMicroseconds = Math.Max(0, _playback.Duration.Ticks / 10);
+        if (durationMicroseconds > 0 && generationStart >= durationMicroseconds)
+        {
+            await DispatchSubtitleUiAsync(() =>
+            {
+                _combinedProgress.CompleteSubtitle();
+                if (translateGeneratedCues)
+                    _combinedProgress.CompleteTranslation(
+                        track.Cues.Count(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText)), track.Cues.Count);
+                _host.SetStatus(F("StatusGeneratedSubtitles", track.Cues.Count));
+            }, document, token);
+            return !translateGeneratedCues || track.Cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+        }
+
+        var options = new GeminiLiveSubtitleOptions(
+            apiKey,
+            string.IsNullOrWhiteSpace(settings.Llm.GeminiLiveModel)
+                ? GeminiLiveTranslateClient.DefaultModel
+                : settings.Llm.GeminiLiveModel.Trim(),
+            LiveTranslateLanguages.Resolve(settings.Llm.TranslationLanguage),
+            string.Equals(settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : (LiveTranslateLanguages.TryResolve(settings.Asr.Language, out var sourceLanguage) ? sourceLanguage : null));
+        var service = new GeminiLiveSubtitleService();
+        var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(settings.Asr.CrispAsrRuntimeDirectory) ?? "ffmpeg";
+        var progress = new Progress<double>(value => SetSubtitleGenerationStatus(value));
+        await foreach (var cue in service.TranscribeAsync(ffmpeg, audio.Input, audio.StreamIndex, generationStart,
+            durationMicroseconds, options, progress, token).ConfigureAwait(false))
+        {
+            token.ThrowIfCancellationRequested();
+            if (!ReferenceEquals(_host.Document, document)) throw new OperationCanceledException(token);
+            if (string.IsNullOrWhiteSpace(cue.Text)) continue;
+            await DispatchSubtitleUiAsync(() =>
+            {
+                if (IsAlreadyGeneratedCue(track, new AsrSegment
+                    {
+                        StartMicroseconds = cue.StartMicroseconds,
+                        EndMicroseconds = cue.EndMicroseconds,
+                        Text = cue.Text
+                    })) return;
+                track.Cues.Add(cue);
+                _host.ScheduleGeneratedSubtitleUiRefresh();
+            }, document, token);
+        }
+
+        if (!ReferenceEquals(_host.Document, document)) return false;
+        await DispatchSubtitleUiAsync(() =>
+        {
+            SubtitleDocument.Sort(track);
+            document.MarkDirty();
+            _host.DrawTimeline();
+            _host.ScheduleSubtitleOverlaySync(force: true);
+            var translatedCount = track.Cues.Count(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+            _combinedProgress.CompleteSubtitle();
+            if (translateGeneratedCues)
+            {
+                if (track.Cues.Count > 0 && translatedCount == track.Cues.Count)
+                    _combinedProgress.CompleteTranslation(translatedCount, track.Cues.Count);
+                else if (!_combinedProgress.UpdateTranslation(translatedCount, track.Cues.Count))
+                    _host.SetStatus(F("StatusTranslated", translatedCount));
+            }
+            else _host.SetStatus(F("StatusGeneratedSubtitles", track.Cues.Count));
+        }, document, token);
+        await AppLog.WriteAsync("info", "asr", "GEMINI_LIVE_SUBTITLES_COMPLETED",
+            $"Generated {track.Cues.Count} cues for {Path.GetFileName(source)} with {settings.Llm.GeminiLiveModel}.");
         return !translateGeneratedCues || track.Cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
     }
 

@@ -1,5 +1,7 @@
 using AIMediaWorker.Asr;
 using AIMediaWorker.Capture;
+using AIMediaWorker.Llm;
+using AIMediaWorker.Network;
 using AIMediaWorker.Settings;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -23,6 +25,9 @@ public sealed partial class CameraWindow : Window
     private readonly AsrWorkerClient _asr = new();
     private readonly AudioCaptureService _audio = new();
     private readonly LiveAsrController _liveAsr;
+    private GeminiLiveCaptionController? _gemini;
+    private string _geminiTranslation = string.Empty;
+    private bool _geminiTurnActive;
     private readonly DispatcherQueueTimer _recordingTimer;
     private readonly Stopwatch _recordingStopwatch = new();
     private TimeSpan _recordingPausedDuration;
@@ -245,9 +250,23 @@ public sealed partial class CameraWindow : Window
     {
         try
         {
+            if (_gemini is not null)
+            {
+                CaptionButton.IsEnabled = false;
+                await StopGeminiCaptionsAsync();
+                CaptionButton.IsEnabled = true;
+                return;
+            }
             if (_liveAsr.IsRunning)
             {
                 CaptionButton.IsEnabled = false; await _liveAsr.StopAsync(); CaptionButton.Content = L("StartCaptionsText"); CaptionButton.IsEnabled = true; return;
+            }
+            if (_settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate)
+            {
+                CaptionButton.IsEnabled = false;
+                await StartGeminiCaptionsAsync();
+                CaptionButton.IsEnabled = true;
+                return;
             }
             if (!File.Exists(AsrRuntimePaths.CrispAsrDllPath))
             {
@@ -297,7 +316,133 @@ public sealed partial class CameraWindow : Window
         CaptionBackground.Visibility = Visibility.Visible;
         CaptionText.Text = result.Text ?? result.Segment?.Text ?? string.Empty;
         CaptionText.Opacity = result.Event == "partial" ? 0.72 : 1;
+        CaptionTranslationText.Text = string.Empty;
+        CaptionTranslationText.Visibility = Visibility.Collapsed;
     });
+
+    private async Task StartGeminiCaptionsAsync()
+    {
+        // Gemini 4 Live Translate reuses the Google provider API key.
+        var apiKey = new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret;
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            SetStatus(L("GeminiLiveApiKeyMissingTitle"), L("GeminiLiveApiKeyMissingMessage"), InfoBarSeverity.Warning);
+            return;
+        }
+
+        var controller = new GeminiLiveCaptionController();
+        controller.InputTranscriptionReceived += OnGeminiInput;
+        controller.OutputTranscriptionReceived += OnGeminiOutput;
+        controller.TurnCompleted += OnGeminiTurnCompleted;
+        controller.Failed += OnGeminiFailed;
+        controller.Disconnected += OnGeminiDisconnected;
+        _gemini = controller;
+        _geminiTranslation = string.Empty;
+        _geminiTurnActive = false;
+        CaptionTranslationText.Text = string.Empty;
+        CaptionTranslationText.Visibility = Visibility.Collapsed;
+        var language = (LanguageCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
+        var sourceLanguage = string.Equals(language, "auto", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : LiveTranslateLanguages.Resolve(language);
+        try
+        {
+            await controller.StartAsync((MicrophoneCombo.SelectedItem as CaptureDevice)?.Id, apiKey,
+                string.IsNullOrWhiteSpace(_settings.Llm.GeminiLiveModel) ? GeminiLiveTranslateClient.DefaultModel : _settings.Llm.GeminiLiveModel.Trim(),
+                LiveTranslateLanguages.Resolve(_settings.Llm.TranslationLanguage), sourceLanguage);
+        }
+        catch
+        {
+            await StopGeminiCaptionsAsync();
+            throw;
+        }
+        CaptionButton.Content = L("StopCaptionsText");
+        SetStatus(L("LiveCaptionsTitle"), L("ListeningMessage"), InfoBarSeverity.Success);
+    }
+
+    private async Task StopGeminiCaptionsAsync()
+    {
+        var controller = _gemini;
+        _gemini = null;
+        if (controller is not null)
+        {
+            controller.InputTranscriptionReceived -= OnGeminiInput;
+            controller.OutputTranscriptionReceived -= OnGeminiOutput;
+            controller.TurnCompleted -= OnGeminiTurnCompleted;
+            controller.Failed -= OnGeminiFailed;
+            controller.Disconnected -= OnGeminiDisconnected;
+            try { await controller.StopAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "camera", "CAMERA_GEMINI_STOP_ERROR", exception.Message, exception); }
+            try { await controller.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "camera", "CAMERA_GEMINI_DISPOSE_ERROR", exception.Message, exception); }
+        }
+        _geminiTranslation = string.Empty;
+        _geminiTurnActive = false;
+        CaptionTranslationText.Text = string.Empty;
+        CaptionTranslationText.Visibility = Visibility.Collapsed;
+        CaptionButton.Content = L("StartCaptionsText");
+    }
+
+    private void OnGeminiInput(object? sender, GeminiLiveTranscription transcription) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!ReferenceEquals(sender, _gemini)) return;
+        CaptionBackground.Visibility = Visibility.Visible;
+        CaptionText.Text = transcription.Text;
+        CaptionText.Opacity = transcription.IsInterim ? 0.72 : 1;
+    });
+
+    private void OnGeminiOutput(object? sender, GeminiLiveTranscription transcription) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!ReferenceEquals(sender, _gemini)) return;
+        var text = Normalize(transcription.Text);
+        if (text.Length == 0) return;
+        if (!_geminiTurnActive)
+        {
+            _geminiTurnActive = true;
+            _geminiTranslation = string.Empty;
+        }
+        _geminiTranslation = Append(_geminiTranslation, text);
+        CaptionTranslationText.Text = _geminiTranslation;
+        CaptionTranslationText.Visibility = Visibility.Visible;
+    });
+
+    private void OnGeminiTurnCompleted(object? sender, EventArgs e) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (ReferenceEquals(sender, _gemini)) _geminiTurnActive = false;
+    });
+
+    private void OnGeminiFailed(object? sender, Exception exception) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (ReferenceEquals(sender, _gemini)) SetStatus(L("LiveAsrErrorTitle"), exception.Message, InfoBarSeverity.Error);
+    });
+
+    private void OnGeminiDisconnected(object? sender, string? reason)
+    {
+        if (!ReferenceEquals(sender, _gemini)) return;
+        DispatcherQueue.TryEnqueue(() => HandleGeminiDisconnectedAsync(sender, reason));
+    }
+
+    private async void HandleGeminiDisconnectedAsync(object? sender, string? reason)
+    {
+        if (!ReferenceEquals(sender, _gemini)) return;
+        await StopGeminiCaptionsAsync();
+        SetStatus(L("GeminiLiveDisconnectedTitle"),
+            string.IsNullOrWhiteSpace(reason) ? L("GeminiLiveDisconnectedMessage") : reason,
+            InfoBarSeverity.Warning);
+    }
+
+    private static string Normalize(string text) =>
+        string.Join(' ', text.Split([' ', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+
+    private static string Append(string current, string next)
+    {
+        if (current.Length == 0) return next;
+        var noSpace = IsNoSpace(current[^1]) && IsNoSpace(next[0]);
+        return noSpace || char.IsPunctuation(next[0]) ? current + next : $"{current} {next}";
+    }
+
+    private static bool IsNoSpace(char character) =>
+        character is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff';
 
     private void ApplyCaptionAppearance()
     {
@@ -305,6 +450,10 @@ public sealed partial class CameraWindow : Window
         CaptionText.FontSize = Math.Clamp(_settings.Capture.CaptionFontSize, 8, 144);
         CaptionText.Foreground = new SolidColorBrush(ParseColor(_settings.Capture.CaptionTextColor, Color.FromArgb(255, 255, 255, 255)));
         CaptionText.MaxLines = Math.Clamp(_settings.Capture.CaptionMaximumLines, 1, 6);
+        CaptionTranslationText.FontFamily = CaptionText.FontFamily;
+        CaptionTranslationText.FontSize = Math.Max(12, Math.Clamp(CaptionText.FontSize * 0.8, 8, 144));
+        CaptionTranslationText.Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 224, 176));
+        CaptionTranslationText.MaxLines = CaptionText.MaxLines;
         CaptionBackground.Background = new SolidColorBrush(ParseColor(_settings.Capture.CaptionBackgroundColor, Color.FromArgb(160, 0, 0, 0)));
         CaptionBackground.VerticalAlignment = _settings.Capture.CaptionPosition.ToLowerInvariant() switch
         {
@@ -378,6 +527,18 @@ public sealed partial class CameraWindow : Window
     private async Task ShutdownAsync()
     {
         Preview.SetMediaPlayer(null);
+        var gemini = _gemini;
+        _gemini = null;
+        if (gemini is not null)
+        {
+            gemini.InputTranscriptionReceived -= OnGeminiInput;
+            gemini.OutputTranscriptionReceived -= OnGeminiOutput;
+            gemini.TurnCompleted -= OnGeminiTurnCompleted;
+            gemini.Failed -= OnGeminiFailed;
+            gemini.Disconnected -= OnGeminiDisconnected;
+            try { await gemini.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("error", "camera", "CAMERA_GEMINI_SHUTDOWN_ERROR", exception.Message, exception); }
+        }
         try
         {
             if (_camera.IsRecording) { await _camera.StopRecordingAsync(); StopRecordingIndicator(); }

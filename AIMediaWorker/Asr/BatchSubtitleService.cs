@@ -15,12 +15,19 @@ public sealed record BatchSubtitleUpdate(string? Path, BatchSubtitleStage Stage,
 public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translator = null)
 {
     public async Task RunAsync(IReadOnlyList<string> paths, AppSettings settings,
-        IProgress<BatchSubtitleUpdate>? progress = null, CancellationToken cancellationToken = default)
+        IProgress<BatchSubtitleUpdate>? progress = null, CancellationToken cancellationToken = default,
+        GeminiLiveSubtitleOptions? gemini = null, bool translateGeneratedSubtitles = false)
     {
         progress?.Report(new(null, BatchSubtitleStage.Loading));
-        await engine.StartAsync(AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory), cancellationToken).ConfigureAwait(false);
-        await engine.LoadModelAsync(settings.Asr.ModelPath!, settings.Asr.AlignerPath,
-            settings.Asr.Device.ToString(), settings.Asr.Precision.ToString(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        var useGemini = gemini is not null && settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
+        if (useGemini && string.IsNullOrWhiteSpace(gemini!.ApiKey))
+            throw new InvalidOperationException("A Google API key is required for Gemini 4 Live Translate.");
+        if (!useGemini)
+        {
+            await engine.StartAsync(AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory), cancellationToken).ConfigureAwait(false);
+            await engine.LoadModelAsync(settings.Asr.ModelPath!, settings.Asr.AlignerPath,
+                settings.Asr.Device.ToString(), settings.Asr.Precision.ToString(), cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
         var segmentation = settings.Subtitle.Segmentation;
         var options = new AsrSegmentationOptions(segmentation.MinimumCueSeconds, segmentation.MaximumCueSeconds,
             segmentation.MaximumLines, segmentation.TargetCharactersPerLine, segmentation.SilenceSplitSeconds,
@@ -36,28 +43,35 @@ public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translat
                 progress?.Report(new(path, BatchSubtitleStage.Generating));
                 if (!File.Exists(path)) throw new FileNotFoundException("Media file was not found.", path);
                 var track = new SubtitleTrack();
-                await foreach (var update in engine.TranscribeFileAsync(path, settings.Asr.Language,
-                    settings.Asr.ChunkDurationSeconds, settings.Asr.UseVad, options,
-                    cancellationToken: cancellationToken).ConfigureAwait(false))
+                if (useGemini)
                 {
-                    if (update.Event == "error") throw new AsrWorkerException(update.Code ?? "ASR_ERROR", update.Message ?? "ASR failed.");
-                    if (update.Event == "segment" && update.Segment is { } segment && !string.IsNullOrWhiteSpace(segment.Text))
-                        track.Cues.Add(new SubtitleCue
-                        {
-                            StartMicroseconds = segment.StartMicroseconds, EndMicroseconds = segment.EndMicroseconds,
-                            Text = segment.Text, Confidence = segment.Confidence,
-                            Source = SubtitleCueSource.AutomaticSpeechRecognition
-                        });
-                    if (update.Progress is { } value) progress?.Report(new(path, BatchSubtitleStage.Generating, value));
+                    await GenerateWithGeminiAsync(path, settings, gemini!, track, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await foreach (var update in engine.TranscribeFileAsync(path, settings.Asr.Language,
+                        settings.Asr.ChunkDurationSeconds, settings.Asr.UseVad, options,
+                        cancellationToken: cancellationToken).ConfigureAwait(false))
+                    {
+                        if (update.Event == "error") throw new AsrWorkerException(update.Code ?? "ASR_ERROR", update.Message ?? "ASR failed.");
+                        if (update.Event == "segment" && update.Segment is { } segment && !string.IsNullOrWhiteSpace(segment.Text))
+                            track.Cues.Add(new SubtitleCue
+                            {
+                                StartMicroseconds = segment.StartMicroseconds, EndMicroseconds = segment.EndMicroseconds,
+                                Text = segment.Text, Confidence = segment.Confidence,
+                                Source = SubtitleCueSource.AutomaticSpeechRecognition
+                            });
+                        if (update.Progress is { } value) progress?.Report(new(path, BatchSubtitleStage.Generating, value));
+                    }
                 }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (track.Cues.Count == 0) throw new InvalidDataException("No speech subtitles were detected.");
                 originalPath = await SaveUniqueAsync(track, path, false, cancellationToken).ConfigureAwait(false);
-                if (translator is not null)
+                if (translator is not null || translateGeneratedSubtitles)
                 {
                     progress?.Report(new(path, BatchSubtitleStage.Translating, OriginalPath: originalPath));
                     // Retry missing cues, rather than silently saving source text in a translated SRT.
-                    for (var attempt = 0; attempt < 3; attempt++)
+                    for (var attempt = 0; translator is not null && attempt < 3; attempt++)
                     {
                         var missing = track.Cues.Where(cue => string.IsNullOrWhiteSpace(cue.TranslatedText)).ToArray();
                         if (missing.Length == 0) break;
@@ -72,12 +86,13 @@ public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translat
                                 return Task.CompletedTask;
                             }, contextCues: track.Cues.ToArray(), cancellationToken: cancellationToken).ConfigureAwait(false);
                     }
-                    if (track.Cues.Any(cue => string.IsNullOrWhiteSpace(cue.TranslatedText)))
+                    if (translator is not null && track.Cues.Any(cue => string.IsNullOrWhiteSpace(cue.TranslatedText)))
                         throw new InvalidDataException("Some subtitles could not be translated. The original SRT was saved.");
                     translationPath = await SaveUniqueAsync(track, path, true, cancellationToken).ConfigureAwait(false);
                 }
                 progress?.Report(new(path, BatchSubtitleStage.Completed, 1, originalPath, translationPath));
             }
+
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 progress?.Report(new(path, BatchSubtitleStage.Cancelled, OriginalPath: originalPath, TranslationPath: translationPath));
@@ -87,6 +102,18 @@ public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translat
             {
                 progress?.Report(new(path, BatchSubtitleStage.Failed, OriginalPath: originalPath, TranslationPath: translationPath, Error: exception.Message));
             }
+        }
+    }
+
+    private static async Task GenerateWithGeminiAsync(string path, AppSettings settings,
+        GeminiLiveSubtitleOptions options, SubtitleTrack track, CancellationToken cancellationToken)
+    {
+        var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(settings.Asr.CrispAsrRuntimeDirectory) ?? "ffmpeg";
+        var service = new GeminiLiveSubtitleService();
+        await foreach (var cue in service.TranscribeAsync(ffmpeg, path, null, 0, null, options, null,
+            cancellationToken).ConfigureAwait(false))
+        {
+            if (!string.IsNullOrWhiteSpace(cue.Text)) track.Cues.Add(cue);
         }
     }
 

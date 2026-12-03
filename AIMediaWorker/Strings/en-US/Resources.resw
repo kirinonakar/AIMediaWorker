@@ -239,4 +239,13 @@ Errors: {4}
 Trust this certificate and connect?</value></data>
   <data name="WebDavConnectButton"><value>Connect</value></data>
   <data name="WebDavConnectionCancelled"><value>The WebDAV connection was cancelled.</value></data>
+  <data name="LiveCaptionEngineSetting.Text"><value>Live caption engine</value></data>
+  <data name="LiveCaptionEngineLocalOption"><value>Local ASR + LLM translation</value></data>
+  <data name="LiveCaptionEngineGeminiOption"><value>Gemini 4 Live Translate</value></data>
+  <data name="GeminiLiveModelSetting.Text"><value>Gemini Live model</value></data>
+  <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate recognizes and translates audio in a single Live API session, replacing the local ASR model and the LLM translation step for live captions. It uses the Google provider API key.</value></data>
+  <data name="GeminiLiveApiKeyMissingTitle"><value>Google API key required</value></data>
+  <data name="GeminiLiveApiKeyMissingMessage"><value>Store a Google API key for the Google provider in AI settings to use Gemini 4 Live Translate.</value></data>
+  <data name="GeminiLiveDisconnectedTitle"><value>Gemini Live session ended</value></data>
+  <data name="GeminiLiveDisconnectedMessage"><value>The live translation session closed. Start captions again to reconnect.</value></data>
 </root>

@@ -239,4 +239,13 @@ SHA-256: {3}
 이 인증서를 신뢰하고 연결하시겠습니까?</value></data>
   <data name="WebDavConnectButton"><value>연결</value></data>
   <data name="WebDavConnectionCancelled"><value>WebDAV 연결을 취소했습니다.</value></data>
+  <data name="LiveCaptionEngineSetting.Text"><value>실시간 자막 엔진</value></data>
+  <data name="LiveCaptionEngineLocalOption"><value>로컬 ASR + LLM 번역</value></data>
+  <data name="LiveCaptionEngineGeminiOption"><value>Gemini 4 Live Translate</value></data>
+  <data name="GeminiLiveModelSetting.Text"><value>Gemini Live 모델</value></data>
+  <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate는 Live API 세션 하나에서 음성 인식과 번역을 함께 수행합니다. 라이브 자막에서 로컬 ASR 모델과 LLM 번역 단계를 대신하며, Google 제공자 API 키를 사용합니다.</value></data>
+  <data name="GeminiLiveApiKeyMissingTitle"><value>Google API 키 필요</value></data>
+  <data name="GeminiLiveApiKeyMissingMessage"><value>Gemini 4 Live Translate를 사용하려면 AI 설정에서 Google 제공자 API 키를 저장하세요.</value></data>
+  <data name="GeminiLiveDisconnectedTitle"><value>Gemini Live 세션 종료</value></data>
+  <data name="GeminiLiveDisconnectedMessage"><value>실시간 번역 세션이 종료되었습니다. 자막을 다시 시작하면 재연결합니다.</value></data>
 </root>

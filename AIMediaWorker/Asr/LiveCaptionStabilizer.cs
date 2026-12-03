@@ -219,73 +219,17 @@ public sealed class LiveCaptionStabilizer
         return tail.Length == 0 ? confirmed : Join(new[] { confirmed, tail });
     }
 
-    private string Normalize(string text) => Join(text.Split([' ', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+    private static string Normalize(string text) => SubtitleTextFlow.CollapseWhitespace(text);
 
     private static string NormalizeForComparison(string text) =>
         new(text.Where(character => !char.IsWhiteSpace(character) && !char.IsPunctuation(character)).Select(char.ToLowerInvariant).ToArray());
 
-    private string Join(IEnumerable<string> values)
-    {
-        var result = string.Empty;
-        foreach (var value in values)
-        {
-            var normalized = CollapseWhitespace(value);
-            if (normalized.Length == 0) continue;
-            result = AppendText(result, normalized);
-        }
-
-        return result.Trim();
-    }
-
-    private string AppendText(string current, string next)
-    {
-        current = current.TrimEnd();
-        next = next.Trim();
-        if (current.Length == 0) return next;
-        if (next.Length == 0) return current;
-
-        var previousCharacter = current[^1];
-        var nextCharacter = next[0];
-        if (SubtitlePunctuation.IsClosingCharacter(nextCharacter) ||
-            SubtitlePunctuation.IsSentenceTerminator(nextCharacter) ||
-            nextCharacter is '、' or '，' or '､' or ',')
-            return current + next;
-        if (IsOpeningPunctuation(previousCharacter)) return current + next;
-        if (IsNoSpaceCjk(previousCharacter) && IsNoSpaceCjk(nextCharacter)) return current + next;
-
-        // A comma/semicolon in Korean and Latin text is followed by a normal
-        // word space. Japanese uses no space after its punctuation.
-        if (SubtitlePunctuation.IsSentenceTerminator(previousCharacter) && !IsJapaneseContext(current + next))
-            return $"{current} {next}";
-        if ((previousCharacter is ',' or ';' or ':') && !IsJapaneseContext(current + next))
-            return $"{current} {next}";
-        return IsWordLike(previousCharacter) && IsWordLike(nextCharacter)
-            ? $"{current} {next}"
-            : current + next;
-    }
-
-    private static string CollapseWhitespace(string text) =>
-        string.Join(' ', text.Split([' ', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
-
-    private static bool IsOpeningPunctuation(char character) => "([{<「『【《（〔〈［｛".Contains(character);
-
-    private static bool IsWordLike(char character) => char.IsLetterOrDigit(character);
+    // Keeping the source's own character flow avoids the "こんにちは 世界" and
+    // "2024 年" spaces that joining rolling ASR windows would otherwise add.
+    private static string Join(IEnumerable<string> values) => SubtitleTextFlow.Join(values);
 
     private static bool IsNoSpaceCjk(char character) =>
         character is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff';
-
-    private bool IsJapaneseContext(string text) =>
-        IsJapaneseLanguage(Language) || text.Any(character => character is >= '\u3040' and <= '\u30ff');
-
-    private static bool IsJapaneseLanguage(string? language)
-    {
-        if (string.IsNullOrWhiteSpace(language)) return false;
-        var normalized = language.Trim().ToLowerInvariant();
-        return normalized.StartsWith("ja", StringComparison.Ordinal) ||
-            normalized.Contains("japanese", StringComparison.Ordinal) ||
-            normalized.Contains("日本", StringComparison.Ordinal) ||
-            normalized.Contains("일본", StringComparison.Ordinal);
-    }
 
     private IReadOnlyList<TimedText>? CreateSourceTimedUnits(AsrSegment segment)
     {

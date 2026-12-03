@@ -34,7 +34,10 @@
                     </StackPanel>
                 </Border>
                 <Border x:Name="CaptionBackground" Background="#A0000000" Padding="16,8" CornerRadius="6" HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="28" MaxWidth="900" Visibility="Collapsed">
-                    <TextBlock x:Name="CaptionText" Foreground="White" FontSize="32" TextAlignment="Center" TextWrapping="Wrap" MaxLines="2" />
+                    <StackPanel>
+                        <TextBlock x:Name="CaptionText" Foreground="White" FontSize="32" TextAlignment="Center" TextWrapping="Wrap" MaxLines="2" />
+                        <TextBlock x:Name="CaptionTranslationText" Foreground="#FFE0B0" FontSize="26" TextAlignment="Center" TextWrapping="Wrap" MaxLines="2" Margin="0,4,0,0" Visibility="Collapsed" />
+                    </StackPanel>
                 </Border>
             </Grid>
             <StackPanel Grid.Row="2" Orientation="Horizontal" Spacing="8">

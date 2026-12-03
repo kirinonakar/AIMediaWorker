@@ -40,6 +40,11 @@ public sealed partial class WindowsCaptionWindow : Window
     private Task? _translationTask;
     private CancellationTokenSource? _translationCancellation;
     private LlmService? _llm;
+    private GeminiLiveCaptionController? _gemini;
+    private string _geminiCommittedCaption = string.Empty;
+    private string _geminiInterimCaption = string.Empty;
+    private string _geminiTranslation = string.Empty;
+    private bool _geminiTurnActive;
     private string _pendingCommittedSource = string.Empty;
     private string _translationSourceContext = string.Empty;
     private string _latestCaptionText = string.Empty;
@@ -176,6 +181,14 @@ public sealed partial class WindowsCaptionWindow : Window
     {
         try
         {
+            if (_gemini is not null)
+            {
+                CaptionButton.IsEnabled = false;
+                await StopGeminiCaptionsAsync();
+                CaptionButton.IsEnabled = true;
+                SetStatus(L("WindowsCaptionStopped.Title"), L("WindowsCaptionStopped.Message"), InfoBarSeverity.Informational);
+                return;
+            }
             if (_liveAsr.IsRunning)
             {
                 CaptionButton.IsEnabled = false;
@@ -183,6 +196,15 @@ public sealed partial class WindowsCaptionWindow : Window
                 CaptionButton.Content = L("WindowsCaptionStart.Content");
                 CaptionButton.IsEnabled = true;
                 SetStatus(L("WindowsCaptionStopped.Title"), L("WindowsCaptionStopped.Message"), InfoBarSeverity.Informational);
+                return;
+            }
+            if (_settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate)
+            {
+                // Gemini 4 Live Translate handles recognition and translation in
+                // one Live API session, so the local ASR model is not needed.
+                CaptionButton.IsEnabled = false;
+                await StartGeminiCaptionsAsync();
+                CaptionButton.IsEnabled = true;
                 return;
             }
             if (!File.Exists(AsrRuntimePaths.CrispAsrDllPath))
@@ -253,6 +275,186 @@ public sealed partial class WindowsCaptionWindow : Window
         QueueStableTranslation(update.CommittedDelta, update.IsFinal);
     });
 
+    private async Task StartGeminiCaptionsAsync()
+    {
+        // Gemini 4 Live Translate shares the Google provider API key, so a single
+        // stored credential covers both text generation and live translation.
+        var apiKey = new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret;
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            SetStatus(L("GeminiLiveApiKeyMissingTitle"), L("GeminiLiveApiKeyMissingMessage"), InfoBarSeverity.Warning);
+            return;
+        }
+
+        ClearCaptionHistory();
+        _geminiCommittedCaption = string.Empty;
+        _geminiInterimCaption = string.Empty;
+        _geminiTranslation = string.Empty;
+        _geminiTurnActive = false;
+        var controller = new GeminiLiveCaptionController();
+        controller.InputTranscriptionReceived += OnGeminiInputTranscription;
+        controller.OutputTranscriptionReceived += OnGeminiOutputTranscription;
+        controller.TurnCompleted += OnGeminiTurnCompleted;
+        controller.Failed += OnGeminiFailed;
+        controller.Disconnected += OnGeminiDisconnected;
+        _gemini = controller;
+        StatusBar.IsOpen = false;
+        try
+        {
+            var model = string.IsNullOrWhiteSpace(_settings.Llm.GeminiLiveModel) ? GeminiLiveTranslateClient.DefaultModel : _settings.Llm.GeminiLiveModel.Trim();
+            var targetLanguage = LiveTranslateLanguages.Resolve(_settings.Llm.TranslationLanguage);
+            var sourceLanguage = string.Equals(_settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
+                ? null
+                : (LiveTranslateLanguages.TryResolve(_settings.Asr.Language, out var code) ? code : null);
+            await controller.StartLoopbackAsync(null, apiKey, model, targetLanguage, sourceLanguage);
+        }
+        catch
+        {
+            await StopGeminiCaptionsAsync();
+            throw;
+        }
+        CaptionButton.Content = L("WindowsCaptionStop.Content");
+        TranslateButton.IsEnabled = true;
+        TranslationOnlyButton.IsEnabled = true;
+    }
+
+    private async Task StopGeminiCaptionsAsync()
+    {
+        var controller = _gemini;
+        _gemini = null;
+        if (controller is not null)
+        {
+            controller.InputTranscriptionReceived -= OnGeminiInputTranscription;
+            controller.OutputTranscriptionReceived -= OnGeminiOutputTranscription;
+            controller.TurnCompleted -= OnGeminiTurnCompleted;
+            controller.Failed -= OnGeminiFailed;
+            controller.Disconnected -= OnGeminiDisconnected;
+            try { await controller.StopAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "captions", "CAPTION_GEMINI_STOP_ERROR", exception.Message, exception); }
+            try { await controller.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "captions", "CAPTION_GEMINI_DISPOSE_ERROR", exception.Message, exception); }
+        }
+        _geminiTurnActive = false;
+        _geminiInterimCaption = string.Empty;
+        _translating = false;
+        _translationQueue.Clear();
+        _pendingCommittedSource = string.Empty;
+        _translationSourceContext = string.Empty;
+        CaptionButton.Content = L("WindowsCaptionStart.Content");
+        TranslateButton.IsChecked = false;
+        TranslateButton.IsEnabled = false;
+        TranslationOnlyButton.IsEnabled = false;
+    }
+
+    private void ApplyGeminiTranslationToggle()
+    {
+        _translationGeneration++;
+        _translationQueue.Clear();
+        _translationDisplayRevision = 0;
+        _pendingCommittedSource = string.Empty;
+        _translationSourceContext = string.Empty;
+        _geminiTurnActive = false;
+        _geminiTranslation = string.Empty;
+        if (TranslateButton.IsChecked == true)
+        {
+            _translating = true;
+            TranslateButton.Content = L("WindowsCaptionTranslateOn.Content");
+            TranslationOnlyButton.IsEnabled = true;
+            RebuildHistoryText();
+            UpdateCaptionFontSize();
+            return;
+        }
+        _translating = false;
+        _pendingFlushTimer.Stop();
+        TranslateButton.Content = L("WindowsCaptionTranslate.Content");
+        TranslationOnlyButton.IsEnabled = false;
+        ClearTranslationHistory();
+        RebuildHistoryText();
+        UpdateCaptionFontSize();
+    }
+
+    private void OnGeminiInputTranscription(object? sender, GeminiLiveTranscription transcription) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(sender, _gemini)) ApplyGeminiInputTranscription(transcription);
+        });
+
+    private void ApplyGeminiInputTranscription(GeminiLiveTranscription transcription)
+    {
+        var text = NormalizeHistoryText(transcription.Text);
+        if (text.Length == 0) return;
+        if (transcription.IsInterim) _geminiInterimCaption = text;
+        else
+        {
+            _geminiCommittedCaption = AppendSource(_geminiCommittedCaption, text);
+            _geminiInterimCaption = string.Empty;
+        }
+        UpdateGeminiCaptionDisplay();
+    }
+
+    private void UpdateGeminiCaptionDisplay()
+    {
+        if (_geminiCommittedCaption.Length > 4000) _geminiCommittedCaption = _geminiCommittedCaption[^4000..].TrimStart();
+        var text = NormalizeHistoryText(AppendSource(_geminiCommittedCaption, _geminiInterimCaption));
+        if (text.Length == 0) return;
+        if (UpdateCaptionSentences(text, null, out _)) UpdateCaptionFontSize();
+    }
+
+    private void OnGeminiOutputTranscription(object? sender, GeminiLiveTranscription transcription) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(sender, _gemini)) ApplyGeminiOutputTranscription(transcription);
+        });
+
+    private void ApplyGeminiOutputTranscription(GeminiLiveTranscription transcription)
+    {
+        if (!_translating) return;
+        var text = NormalizeHistoryText(transcription.Text);
+        if (text.Length == 0) return;
+        var startsTurn = !_geminiTurnActive;
+        if (startsTurn)
+        {
+            _geminiTurnActive = true;
+            _geminiTranslation = string.Empty;
+        }
+        _geminiTranslation = AppendTranslation(_geminiTranslation, text);
+        if (SetLatestTranslation(_geminiTranslation, ++_latestTranslationRevision, startsTurn)) UpdateCaptionFontSize();
+    }
+
+    private void OnGeminiTurnCompleted(object? sender, EventArgs e) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!ReferenceEquals(sender, _gemini)) return;
+            _geminiTurnActive = false;
+            if (_geminiInterimCaption.Length == 0) return;
+            // Input transcription is normally finalized before turnComplete; keep
+            // any remaining interim hypothesis instead of dropping it silently.
+            _geminiCommittedCaption = AppendSource(_geminiCommittedCaption, _geminiInterimCaption);
+            _geminiInterimCaption = string.Empty;
+            UpdateGeminiCaptionDisplay();
+        });
+
+    private void OnGeminiFailed(object? sender, Exception exception) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(sender, _gemini)) SetStatus(L("WindowsCaptionErrorTitle"), exception.Message, InfoBarSeverity.Error);
+        });
+
+    private void OnGeminiDisconnected(object? sender, string? reason)
+    {
+        if (!ReferenceEquals(sender, _gemini)) return;
+        DispatcherQueue.TryEnqueue(() => HandleGeminiDisconnectedAsync(sender, reason));
+    }
+
+    private async void HandleGeminiDisconnectedAsync(object? sender, string? reason)
+    {
+        if (!ReferenceEquals(sender, _gemini)) return;
+        await StopGeminiCaptionsAsync();
+        SetStatus(L("GeminiLiveDisconnectedTitle"),
+            string.IsNullOrWhiteSpace(reason) ? L("GeminiLiveDisconnectedMessage") : reason,
+            InfoBarSeverity.Warning);
+    }
+
     private void OnPendingFlushTick(DispatcherQueueTimer sender, object args)
     {
         sender.Stop();
@@ -263,6 +465,11 @@ public sealed partial class WindowsCaptionWindow : Window
 
     private void OnTranslateClick(object sender, RoutedEventArgs e)
     {
+        if (_settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate)
+        {
+            ApplyGeminiTranslationToggle();
+            return;
+        }
         if (TranslateButton.IsChecked == true)
         {
             if (string.IsNullOrWhiteSpace(_settings.Llm.Model))
@@ -493,21 +700,14 @@ public sealed partial class WindowsCaptionWindow : Window
         return SubtitlePunctuation.EndsSentence(text);
     }
 
+    // Japanese never separates its words with spaces, so a fragment that ends
+    // next to CJK text must be appended without the space a Korean or Latin
+    // transcript would need.
     private static string AppendSource(string current, string next) =>
-        string.IsNullOrWhiteSpace(current) ? next.Trim() : $"{current.TrimEnd()} {next.TrimStart()}";
+        SubtitleTextFlow.Append(NormalizeHistoryText(current), NormalizeHistoryText(next));
 
-    private static string AppendTranslation(string current, string next)
-    {
-        current = NormalizeHistoryText(current);
-        next = NormalizeHistoryText(next);
-        if (current.Length == 0) return next;
-        if (next.Length == 0) return current;
-        var noSpace = IsNoSpaceTranslationCharacter(current[^1]) && IsNoSpaceTranslationCharacter(next[0]);
-        return noSpace || char.IsPunctuation(next[0]) ? current + next : $"{current} {next}";
-    }
-
-    private static bool IsNoSpaceTranslationCharacter(char character) =>
-        character is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff';
+    private static string AppendTranslation(string current, string next) =>
+        SubtitleTextFlow.Append(NormalizeHistoryText(current), NormalizeHistoryText(next));
 
     private void ApplyCaptionAppearance()
     {
@@ -611,20 +811,19 @@ public sealed partial class WindowsCaptionWindow : Window
         var visiblePreviousCaptions = _showPrevious ? _captionPreviousItems.TakeLast(_previousSentenceCount) : [];
         var visiblePreviousTranslations = _showPrevious ? _translationPreviousItems.TakeLast(_previousSentenceCount) : [];
         var hideOriginal = _translating && _translationOnly;
-        CaptionPreviousText.Text = string.Join(" ", visiblePreviousCaptions);
+        CaptionPreviousText.Text = SubtitleTextFlow.Join(visiblePreviousCaptions);
         CaptionLatestText.Text = _latestCaptionText;
         CaptionPreviousText.Visibility = hideOriginal || string.IsNullOrWhiteSpace(CaptionPreviousText.Text) ? Visibility.Collapsed : Visibility.Visible;
         CaptionLatestText.Visibility = hideOriginal || string.IsNullOrWhiteSpace(CaptionLatestText.Text) ? Visibility.Collapsed : Visibility.Visible;
 
-        TranslationPreviousText.Text = string.Join(" ", visiblePreviousTranslations);
+        TranslationPreviousText.Text = SubtitleTextFlow.Join(visiblePreviousTranslations);
         TranslationLatestText.Text = _latestTranslationText;
         TranslationPreviousText.Visibility = _translating && !string.IsNullOrWhiteSpace(TranslationPreviousText.Text) ? Visibility.Visible : Visibility.Collapsed;
         TranslationLatestText.Visibility = _translating && !string.IsNullOrWhiteSpace(TranslationLatestText.Text)
             ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private static string NormalizeHistoryText(string text) =>
-        string.Join(' ', text.Split([' ', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+    private static string NormalizeHistoryText(string text) => SubtitleTextFlow.CollapseWhitespace(text);
 
 
     private void ClearCaptionHistory()
@@ -738,6 +937,18 @@ public sealed partial class WindowsCaptionWindow : Window
     private async Task ShutdownAsync()
     {
         _translating = false;
+        var gemini = _gemini;
+        _gemini = null;
+        if (gemini is not null)
+        {
+            gemini.InputTranscriptionReceived -= OnGeminiInputTranscription;
+            gemini.OutputTranscriptionReceived -= OnGeminiOutputTranscription;
+            gemini.TurnCompleted -= OnGeminiTurnCompleted;
+            gemini.Failed -= OnGeminiFailed;
+            gemini.Disconnected -= OnGeminiDisconnected;
+            try { await gemini.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("error", "captions", "CAPTION_GEMINI_SHUTDOWN_ERROR", exception.Message, exception); }
+        }
         _translationCancellation?.Cancel();
         if (_translationTask is not null) { try { await _translationTask.ConfigureAwait(false); } catch { } }
         _translationCancellation?.Dispose(); _translationCancellation = null; _translationTask = null;
