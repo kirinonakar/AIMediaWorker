@@ -243,7 +243,7 @@ SHA-256: {3}
   <data name="LiveCaptionEngineLocalOption"><value>ローカル ASR + LLM 翻訳</value></data>
   <data name="LiveCaptionEngineGeminiOption"><value>Gemini 4 Live Translate</value></data>
   <data name="GeminiLiveModelSetting.Text"><value>Gemini Live モデル</value></data>
-  <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate は 1 つの Live API セッションで音声認識と翻訳を同時に行います。リアルタイム字幕でローカル ASR モデルと LLM 翻訳を置き換え、Google プロバイダーの API キーを使用します。</value></data>
+  <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate は Windows 字幕とカメラのリアルタイム字幕でのみ使用されます。これらの字幕では 1 つの Live API セッションで音声認識と翻訳を同時に行い、Google プロバイダーの API キーを使用します。動画の再生とバッチ字幕は常にローカルの Qwen3 ASR モデルを使用します。</value></data>
   <data name="GeminiLiveApiKeyMissingTitle"><value>Google API キーが必要です</value></data>
   <data name="GeminiLiveApiKeyMissingMessage"><value>Gemini 4 Live Translate を使うには、AI 設定で Google プロバイダーの API キーを保存してください。</value></data>
   <data name="GeminiLiveDisconnectedTitle"><value>Gemini Live セッション終了</value></data>

@@ -152,27 +152,13 @@ public sealed partial class BatchSubtitleWindow : Window
         try
         {
             var settings = await SettingsService.CreateDefault().LoadAsync(token);
-            var geminiEnabled = settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
-            TranslationText.Text = geminiEnabled
-                ? F("BatchTranslationSettings", "Google",
-                    string.IsNullOrWhiteSpace(settings.Llm.GeminiLiveModel) ? LlmSettings.DefaultGeminiLiveModel : settings.Llm.GeminiLiveModel,
-                    settings.Llm.TranslationLanguage)
-                : F("BatchTranslationSettings", settings.Llm.Provider, settings.Llm.Model ?? "—", settings.Llm.TranslationLanguage);
-            if (translate && !geminiEnabled && string.IsNullOrWhiteSpace(settings.Llm.Model)) throw new InvalidOperationException(L("LlmModelMissingMessage"));
-            var geminiApiKey = geminiEnabled ? new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret : null;
-            if (geminiEnabled && string.IsNullOrWhiteSpace(geminiApiKey)) throw new InvalidOperationException(L("GeminiLiveApiKeyMissingMessage"));
-            var provider = translate && !geminiEnabled ? new LlmProviderFactory(new WindowsCredentialService()).Create(settings.Llm.Provider) : null;
+            // Batch jobs always use the local Qwen3 ASR model and the text LLM, even when
+            // Gemini 4 Live Translate is selected for live captions.
+            TranslationText.Text = F("BatchTranslationSettings", settings.Llm.Provider, settings.Llm.Model ?? "—", settings.Llm.TranslationLanguage);
+            if (translate && string.IsNullOrWhiteSpace(settings.Llm.Model)) throw new InvalidOperationException(L("LlmModelMissingMessage"));
+            var provider = translate ? new LlmProviderFactory(new WindowsCredentialService()).Create(settings.Llm.Provider) : null;
             using var disposable = provider as IDisposable;
             var translator = provider is null ? null : new LlmService(provider, settings.Llm.Model!, settings.Llm.ThinkingLevel);
-            var gemini = geminiEnabled
-                ? new GeminiLiveSubtitleOptions(
-                    geminiApiKey!,
-                    string.IsNullOrWhiteSpace(settings.Llm.GeminiLiveModel) ? LlmSettings.DefaultGeminiLiveModel : settings.Llm.GeminiLiveModel.Trim(),
-                    LiveTranslateLanguages.Resolve(settings.Llm.TranslationLanguage),
-                    string.Equals(settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
-                        ? null
-                        : (LiveTranslateLanguages.TryResolve(settings.Asr.Language, out var sourceLanguage) ? sourceLanguage : null))
-                : null;
             await using var engine = new AsrWorkerClient();
             var progress = new InlineProgress<BatchSubtitleUpdate>(update => DispatcherQueue.TryEnqueue(() =>
             {
@@ -194,7 +180,7 @@ public sealed partial class BatchSubtitleWindow : Window
                 Progress.IsIndeterminate = false;
                 Progress.Value = 100d * finished / pending.Length;
             }));
-            await new BatchSubtitleService(engine, translator).RunAsync(pending.Select(file => file.Path).ToArray(), settings, progress, token, gemini, translate);
+            await new BatchSubtitleService(engine, translator).RunAsync(pending.Select(file => file.Path).ToArray(), settings, progress, token, translate);
             // All progress callbacks are queued before this continuation on the UI dispatcher.
             StatusText.Text = F("BatchFinished", pending.Length - failed, failed);
         }

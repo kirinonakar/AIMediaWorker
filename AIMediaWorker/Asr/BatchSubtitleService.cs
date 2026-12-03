@@ -14,20 +14,16 @@ public sealed record BatchSubtitleUpdate(string? Path, BatchSubtitleStage Stage,
 /// <summary>Processes local media sequentially, keeping each file's results independent of playback.</summary>
 public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translator = null)
 {
+    // Batch subtitle generation always uses the local Qwen3 ASR model; Gemini 4 Live
+    // Translate is reserved for Windows captions and camera live captions.
     public async Task RunAsync(IReadOnlyList<string> paths, AppSettings settings,
         IProgress<BatchSubtitleUpdate>? progress = null, CancellationToken cancellationToken = default,
-        GeminiLiveSubtitleOptions? gemini = null, bool translateGeneratedSubtitles = false)
+        bool translateGeneratedSubtitles = false)
     {
         progress?.Report(new(null, BatchSubtitleStage.Loading));
-        var useGemini = gemini is not null && settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
-        if (useGemini && string.IsNullOrWhiteSpace(gemini!.ApiKey))
-            throw new InvalidOperationException("A Google API key is required for Gemini 4 Live Translate.");
-        if (!useGemini)
-        {
-            await engine.StartAsync(AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory), cancellationToken).ConfigureAwait(false);
-            await engine.LoadModelAsync(settings.Asr.ModelPath!, settings.Asr.AlignerPath,
-                settings.Asr.Device.ToString(), settings.Asr.Precision.ToString(), cancellationToken: cancellationToken).ConfigureAwait(false);
-        }
+        await engine.StartAsync(AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory), cancellationToken).ConfigureAwait(false);
+        await engine.LoadModelAsync(settings.Asr.ModelPath!, settings.Asr.AlignerPath,
+            settings.Asr.Device.ToString(), settings.Asr.Precision.ToString(), cancellationToken: cancellationToken).ConfigureAwait(false);
         var segmentation = settings.Subtitle.Segmentation;
         var options = new AsrSegmentationOptions(segmentation.MinimumCueSeconds, segmentation.MaximumCueSeconds,
             segmentation.MaximumLines, segmentation.TargetCharactersPerLine, segmentation.SilenceSplitSeconds,
@@ -43,26 +39,19 @@ public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translat
                 progress?.Report(new(path, BatchSubtitleStage.Generating));
                 if (!File.Exists(path)) throw new FileNotFoundException("Media file was not found.", path);
                 var track = new SubtitleTrack();
-                if (useGemini)
+                await foreach (var update in engine.TranscribeFileAsync(path, settings.Asr.Language,
+                    settings.Asr.ChunkDurationSeconds, settings.Asr.UseVad, options,
+                    cancellationToken: cancellationToken).ConfigureAwait(false))
                 {
-                    await GenerateWithGeminiAsync(path, settings, gemini!, track, cancellationToken).ConfigureAwait(false);
-                }
-                else
-                {
-                    await foreach (var update in engine.TranscribeFileAsync(path, settings.Asr.Language,
-                        settings.Asr.ChunkDurationSeconds, settings.Asr.UseVad, options,
-                        cancellationToken: cancellationToken).ConfigureAwait(false))
-                    {
-                        if (update.Event == "error") throw new AsrWorkerException(update.Code ?? "ASR_ERROR", update.Message ?? "ASR failed.");
-                        if (update.Event == "segment" && update.Segment is { } segment && !string.IsNullOrWhiteSpace(segment.Text))
-                            track.Cues.Add(new SubtitleCue
-                            {
-                                StartMicroseconds = segment.StartMicroseconds, EndMicroseconds = segment.EndMicroseconds,
-                                Text = segment.Text, Confidence = segment.Confidence,
-                                Source = SubtitleCueSource.AutomaticSpeechRecognition
-                            });
-                        if (update.Progress is { } value) progress?.Report(new(path, BatchSubtitleStage.Generating, value));
-                    }
+                    if (update.Event == "error") throw new AsrWorkerException(update.Code ?? "ASR_ERROR", update.Message ?? "ASR failed.");
+                    if (update.Event == "segment" && update.Segment is { } segment && !string.IsNullOrWhiteSpace(segment.Text))
+                        track.Cues.Add(new SubtitleCue
+                        {
+                            StartMicroseconds = segment.StartMicroseconds, EndMicroseconds = segment.EndMicroseconds,
+                            Text = segment.Text, Confidence = segment.Confidence,
+                            Source = SubtitleCueSource.AutomaticSpeechRecognition
+                        });
+                    if (update.Progress is { } value) progress?.Report(new(path, BatchSubtitleStage.Generating, value));
                 }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (track.Cues.Count == 0) throw new InvalidDataException("No speech subtitles were detected.");
@@ -102,20 +91,6 @@ public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translat
             {
                 progress?.Report(new(path, BatchSubtitleStage.Failed, OriginalPath: originalPath, TranslationPath: translationPath, Error: exception.Message));
             }
-        }
-    }
-
-    private static async Task GenerateWithGeminiAsync(string path, AppSettings settings,
-        GeminiLiveSubtitleOptions options, SubtitleTrack track, CancellationToken cancellationToken)
-    {
-        var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(settings.Asr.CrispAsrRuntimeDirectory) ?? "ffmpeg";
-        var runtimeDirectory = AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory);
-        var service = new GeminiLiveSubtitleService();
-        await foreach (var cue in service.TranscribeAsync(ffmpeg, path, null, 0, null,
-            options with { AsrRuntimeDirectory = runtimeDirectory }, null,
-            cancellationToken).ConfigureAwait(false))
-        {
-            if (!string.IsNullOrWhiteSpace(cue.Text)) track.Cues.Add(cue);
         }
     }
 
