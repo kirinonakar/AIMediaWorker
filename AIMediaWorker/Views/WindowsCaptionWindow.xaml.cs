@@ -791,8 +791,15 @@ public sealed partial class WindowsCaptionWindow : Window
         {
             AddTranslationToPrevious(_latestTranslationText);
         }
+
+        // The provider streams a whole turn at once, so an older sentence must
+        // move to the history line as soon as the next one starts; otherwise the
+        // previous translation keeps growing on the newest line. A sentence that
+        // never received a terminator keeps only its newest characters.
+        var units = LiveTranslationDisplay.Split(current);
+        for (var index = 0; index < units.Count - 1; index++) AddTranslationToPrevious(units[index]);
         _latestTranslationRevision = revision;
-        _latestTranslationText = current;
+        _latestTranslationText = units.Count > 0 ? units[^1] : current;
         RebuildHistoryText();
         return true;
     }
@@ -800,7 +807,9 @@ public sealed partial class WindowsCaptionWindow : Window
     private void AddTranslationToPrevious(string text)
     {
         var current = NormalizeHistoryText(text);
-        if (string.IsNullOrWhiteSpace(current) ||
+        // Only a finished sentence becomes a previous line; an unterminated
+        // fragment is what the display is trying to drop.
+        if (string.IsNullOrWhiteSpace(current) || !SubtitlePunctuation.EndsSentence(current) ||
             _translationPreviousItems.Contains(current, StringComparer.OrdinalIgnoreCase)) return;
         _translationPreviousItems.Add(current);
         while (_translationPreviousItems.Count > MaximumDisplayedTranslationHistoryItems)
