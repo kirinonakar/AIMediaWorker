@@ -64,7 +64,7 @@ public static class SpeechRegionDetector
 internal static class SpeechRegionTiming
 {
     public static void Align(
-        IReadOnlyList<(SubtitleCue Cue, long? Start, long? End)> cues,
+        IReadOnlyList<(SubtitleCue Cue, long? Start, long? End, bool HasAlignedStart)> cues,
         IReadOnlyList<(long Start, long End)> voiceRegions,
         IReadOnlyList<(long Start, long End)> speechRegions,
         long duration)
@@ -74,7 +74,7 @@ internal static class SpeechRegionTiming
         var exactStart = false;
         for (var index = 0; index < cues.Count; index++)
         {
-            var (_, cueStart, cueEnd) = cues[index];
+            var (_, cueStart, cueEnd, _) = cues[index];
             // Leave room for cues between anchors and ignore overlapping or out-of-chunk offsets.
             var latestAnchor = duration - (cues.Count - index);
             if (cueStart is { } left && left >= start + index - first && left <= latestAnchor &&
@@ -130,13 +130,10 @@ internal static class SpeechRegionTiming
                 cue.EndMicroseconds = Math.Clamp(cueEnd, cue.StartMicroseconds + 1, latestEnd);
                 // A transcription or a padded activity offset may begin in silence.
                 // Only advance the start when the same cue still contains detected audio.
-                foreach (var region in local)
-                {
-                    if (region.End <= cue.StartMicroseconds) continue;
-                    if (region.Start > cue.StartMicroseconds && region.Start < cue.EndMicroseconds)
-                        cue.StartMicroseconds = region.Start;
-                    break;
-                }
+                var firstSound = local.Find(region => region.End > cue.StartMicroseconds);
+                if (!(index == first && exactStart && cues[index].HasAlignedStart) &&
+                    firstSound.Start > cue.StartMicroseconds && firstSound.Start < cue.EndMicroseconds)
+                    cue.StartMicroseconds = firstSound.Start;
                 previousEnd = cue.EndMicroseconds;
             }
         }

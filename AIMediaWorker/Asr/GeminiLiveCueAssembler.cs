@@ -11,8 +11,8 @@ public sealed class GeminiLiveCueAssembler
 {
     private readonly List<string> _source = [];
     private readonly StringBuilder _translation = new();
-    private readonly List<(SubtitleCue Cue, long? Start, long? End)> _completed = [];
-    private readonly List<SubtitleCue> _sourceCues = [];
+    private readonly List<(SubtitleCue Cue, long? Start, long? End, bool HasAlignedStart)> _completed = [];
+    private readonly List<int> _sourceCueIndices = [];
     private readonly List<(long Start, long End)> _voiceRegions = [];
     private string _interim = string.Empty;
     private long? _interimStart;
@@ -110,8 +110,8 @@ public sealed class GeminiLiveCueAssembler
             TranslatedText = translation.Length > 0 ? translation : null,
             Source = SubtitleCueSource.AutomaticSpeechRecognition
         };
-        _completed.Add((cue, start, end));
-        if (hasOriginal) _sourceCues.Add(cue);
+        if (hasOriginal) _sourceCueIndices.Add(_completed.Count);
+        _completed.Add((cue, start, end, false));
     }
 
     public IReadOnlyList<SubtitleCue> FinishChunk(
@@ -119,15 +119,34 @@ public sealed class GeminiLiveCueAssembler
         Func<string, IReadOnlyList<AsrWord>?>? alignSource = null)
     {
         CompleteTurn();
+        if (alignSource is not null && _sourceCueIndices.Count > 0)
+            FillMissingCueOffsets(durationMicroseconds, alignSource);
         SpeechRegionTiming.Align(_completed, _voiceRegions, speechRegions, durationMicroseconds);
-        if (alignSource is not null && _sourceCues.Count > 0)
-            GeminiLiveCueStartAlignment.Refine(_sourceCues, alignSource);
         var cues = _completed.Select(item => item.Cue).ToArray();
         _completed.Clear();
-        _sourceCues.Clear();
+        _sourceCueIndices.Clear();
         _voiceRegions.Clear();
         _activityStart = null;
         return cues;
+    }
+
+    private void FillMissingCueOffsets(long duration, Func<string, IReadOnlyList<AsrWord>?> alignSource)
+    {
+        var originals = _sourceCueIndices.Select(index => _completed[index]).ToArray();
+        if (originals.All(item => item.Start >= 0 && item.End > item.Start && item.End <= duration)) return;
+
+        var offsets = GeminiLiveCueAlignment.FindCueOffsets(originals.Select(item => item.Cue).ToArray(), alignSource);
+        for (var index = 0; index < offsets.Length; index++)
+        {
+            if (offsets[index] is not { } aligned || aligned.End > duration) continue;
+            var (cue, start, end, _) = originals[index];
+            if (start < 0 || start >= duration) start = null;
+            if (end <= 0 || end > duration) end = null;
+            var useAlignedStart = start is null && (end is null || aligned.Start < end);
+            if (useAlignedStart) start = aligned.Start;
+            if (end is null && (start is null || aligned.End > start)) end = aligned.End;
+            _completed[_sourceCueIndices[index]] = (cue, start, end, useAlignedStart);
+        }
     }
 
     private void IncludeSourceOffsets(long? start, long? end)

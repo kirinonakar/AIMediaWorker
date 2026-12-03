@@ -195,7 +195,7 @@ public sealed class GeminiLiveSubtitleService
             cancellationToken.ThrowIfCancellationRequested();
             var duration = BytesToMicroseconds(pcm.Length);
             var cues = assembler.FinishChunk(duration, regions, transcript =>
-                GeminiLiveCueStartAlignment.AlignSource(transcript, pcm, duration, options.AsrRuntimeDirectory,
+                GeminiLiveCueAlignment.AlignSource(transcript, pcm, duration, options.AsrRuntimeDirectory,
                     cancellationToken, error => Log($"chunk {chunkStartMicroseconds}: local word alignment unavailable: {error}")));
             foreach (var cue in cues)
             {

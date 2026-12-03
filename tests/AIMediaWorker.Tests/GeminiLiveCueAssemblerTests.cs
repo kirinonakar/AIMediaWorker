@@ -170,9 +170,9 @@ public sealed class GeminiLiveCueAssemblerTests
     public void UsesTheFirstAlignedWordOfEachCueWithoutChangingItsEnd()
     {
         var assembler = new GeminiLiveCueAssembler();
-        assembler.AddInput(new GeminiLiveTranscription("静かです。", false, 1_000_000, 6_000_000));
+        assembler.AddInput(new GeminiLiveTranscription("静かです。", false, EndMicroseconds: 6_000_000));
         assembler.CompleteTurn();
-        assembler.AddInput(new GeminiLiveTranscription("次です！", false, 6_000_000, 11_000_000));
+        assembler.AddInput(new GeminiLiveTranscription("次です！", false, EndMicroseconds: 11_000_000));
 
         var cues = assembler.FinishChunk(12_000_000, [(1_000_000, 11_000_000)], transcript =>
         {
@@ -191,15 +191,55 @@ public sealed class GeminiLiveCueAssemblerTests
             cue => Assert.Equal((9_000_000L, 11_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)));
     }
 
+    [Fact]
+    public void PlacesUntimedCuesUsingBothAlignedOffsetsPastBackgroundAudio()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("First phrase", false));
+        assembler.CompleteTurn();
+        assembler.AddInput(new GeminiLiveTranscription("Second phrase", false));
+
+        var cues = assembler.FinishChunk(28_000_000, [(1_000_000, 9_000_000), (19_400_000, 23_000_000)], _ =>
+        [
+            new AsrWord { Text = "First", StartMicroseconds = 19_000_000, EndMicroseconds = 19_700_000 },
+            new AsrWord { Text = "phrase", StartMicroseconds = 19_700_000, EndMicroseconds = 20_000_000 },
+            new AsrWord { Text = "Second", StartMicroseconds = 22_000_000, EndMicroseconds = 22_600_000 },
+            new AsrWord { Text = "phrase", StartMicroseconds = 22_600_000, EndMicroseconds = 22_900_000 }
+        ]);
+
+        Assert.Collection(cues,
+            cue => Assert.Equal((19_000_000L, 20_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((22_000_000L, 22_900_000L), (cue.StartMicroseconds, cue.EndMicroseconds)));
+    }
+
+    [Fact]
+    public void PreservesCompleteServerOffsetsWhenAligningAnotherCue()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("First", false, 1_000_000, 3_000_000));
+        assembler.CompleteTurn();
+        assembler.AddInput(new GeminiLiveTranscription("Second", false));
+
+        var cues = assembler.FinishChunk(10_000_000, [], _ =>
+        [
+            new AsrWord { Text = "First", StartMicroseconds = 1_400_000, EndMicroseconds = 2_500_000 },
+            new AsrWord { Text = "Second", StartMicroseconds = 6_000_000, EndMicroseconds = 8_000_000 }
+        ]);
+
+        Assert.Collection(cues,
+            cue => Assert.Equal((1_000_000L, 3_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((6_000_000L, 8_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)));
+    }
+
     [Theory]
     [InlineData("Other", 2_500_000)]
     [InlineData("Source", 4_100_000)]
     public void KeepsCueTimingWhenWordAlignmentDoesNotFit(string alignedText, long alignedStart)
     {
         var assembler = new GeminiLiveCueAssembler();
-        assembler.AddInput(new GeminiLiveTranscription("Source", false, 2_000_000, 4_000_000));
+        assembler.AddInput(new GeminiLiveTranscription("Source", false, EndMicroseconds: 4_000_000));
 
-        var cue = Assert.Single(assembler.FinishChunk(6_000_000, [], _ =>
+        var cue = Assert.Single(assembler.FinishChunk(6_000_000, [(2_000_000, 4_000_000)], _ =>
             [new AsrWord { Text = alignedText, StartMicroseconds = alignedStart, EndMicroseconds = alignedStart + 200_000 }]));
 
         Assert.Equal((2_000_000L, 4_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds));
