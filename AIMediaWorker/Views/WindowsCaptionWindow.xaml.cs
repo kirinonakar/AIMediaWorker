@@ -419,6 +419,7 @@ public sealed partial class WindowsCaptionWindow : Window
         }
         _geminiTranslation = AppendTranslation(_geminiTranslation, text);
         if (SetLatestTranslation(_geminiTranslation, ++_latestTranslationRevision, startsTurn)) UpdateCaptionFontSize();
+        if (transcription.Finished) _geminiTurnActive = false;
     }
 
     private void OnGeminiTurnCompleted(object? sender, EventArgs e) =>

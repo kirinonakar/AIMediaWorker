@@ -64,13 +64,53 @@ public sealed class GeminiLiveCueAssemblerTests
     }
 
     [Fact]
-    public void DropsTurnsWithoutSourceText()
+    public void UsesTranslationWhenSourceIsMissing()
     {
         var assembler = new GeminiLiveCueAssembler();
         assembler.AddOutput(new GeminiLiveTranscription("번역만", false));
 
-        Assert.Null(assembler.CompleteTurn());
-        Assert.Empty(assembler.TakeCompleted());
+        var cue = assembler.CompleteTurn();
+
+        Assert.NotNull(cue);
+        Assert.Equal("번역만", cue!.Text);
+        Assert.Null(cue.TranslatedText);
+    }
+
+    [Fact]
+    public void ShouldFlushAfterSentenceTerminator()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("원문", false, 0, 1_000_000));
+        assembler.AddOutput(new GeminiLiveTranscription("번역입니다.", false));
+
+        Assert.True(assembler.ShouldFlush());
+        var cue = assembler.CompleteTurn();
+        Assert.Equal("번역입니다.", cue!.TranslatedText);
+    }
+
+    [Fact]
+    public void DoesNotFlushUntilTranslationLooksComplete()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddOutput(new GeminiLiveTranscription("번역", false));
+        Assert.False(assembler.ShouldFlush());
+
+        assembler.AddInput(new GeminiLiveTranscription("원문", false));
+        Assert.False(assembler.ShouldFlush());
+    }
+
+    [Fact]
+    public void AlignsCuesToDetectedSpeechRegionsWhenOffsetsAreMissing()
+    {
+        var assembler = new GeminiLiveCueAssembler([(2_000_000L, 4_000_000L), (6_000_000L, 8_000_000L)]);
+        assembler.AddInput(new GeminiLiveTranscription("원문", false));
+        assembler.AddOutput(new GeminiLiveTranscription("번역.", false));
+
+        var cue = assembler.CompleteTurn();
+
+        Assert.NotNull(cue);
+        Assert.Equal(2_000_000, cue!.StartMicroseconds);
+        Assert.InRange(cue.EndMicroseconds, 2_800_000, 4_000_000);
     }
 
     [Fact]

@@ -8,7 +8,7 @@ namespace AIMediaWorker.Llm;
 
 /// <summary>One transcription chunk returned by a Gemini Live session.</summary>
 public sealed record GeminiLiveTranscription(
-    string Text, bool IsInterim, long StartMicroseconds = 0, long EndMicroseconds = 0);
+    string Text, bool IsInterim, long StartMicroseconds = 0, long EndMicroseconds = 0, bool Finished = false);
 
 /// <summary>A speech activity boundary reported with its audio offset.</summary>
 public sealed record GeminiLiveVoiceActivity(bool IsStart, long AudioOffsetMicroseconds);
@@ -36,6 +36,8 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
     public event EventHandler<Exception>? Failed;
     public event EventHandler<string?>? Disconnected;
 
+    public bool IsOpen => _socket.State == WebSocketState.Open;
+
     public async Task ConnectAsync(
         string apiKey,
         string model,
@@ -45,7 +47,15 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(apiKey);
         var uri = new Uri($"{Endpoint}?key={Uri.EscapeDataString(apiKey)}");
-        await _socket.ConnectAsync(uri, cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _socket.ConnectAsync(uri, cancellationToken)
+                .WaitAsync(TimeSpan.FromSeconds(20), cancellationToken).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw new TimeoutException("Gemini Live did not respond to the connection request.");
+        }
         _receiveTask = Task.Run(() => ReceiveLoopAsync(_receiveCancellation.Token), CancellationToken.None);
         await SendSetupAsync(model, targetLanguageCode, sourceLanguageCode, cancellationToken).ConfigureAwait(false);
         // Audio sent before setupComplete can be dropped, so wait for the ack.
@@ -72,7 +82,7 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
         try
         {
             if (_socket.State != WebSocketState.Open) return;
-            await _socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
+            await SendPayloadAsync(payload, cancellationToken).ConfigureAwait(false);
         }
         finally { _sendGate.Release(); }
     }
@@ -86,7 +96,7 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
         try
         {
             if (_socket.State != WebSocketState.Open) return;
-            await _socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
+            await SendPayloadAsync(payload, cancellationToken).ConfigureAwait(false);
         }
         finally { _sendGate.Release(); }
     }
@@ -155,9 +165,24 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
         await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellationToken).ConfigureAwait(false);
+            await SendPayloadAsync(payload, cancellationToken).ConfigureAwait(false);
         }
         finally { _sendGate.Release(); }
+    }
+
+    private async Task SendPayloadAsync(byte[] payload, CancellationToken cancellationToken)
+    {
+        // A stalled Live socket must surface as an error instead of looking frozen.
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            await _socket.SendAsync(payload, WebSocketMessageType.Text, true, timeout.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException("Gemini Live stopped accepting audio.");
+        }
     }
 
     private async Task ReceiveLoopAsync(CancellationToken cancellationToken)
@@ -219,15 +244,18 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
         if (content["interimInputTranscription"] is JsonObject interimNode &&
             ReadText(interimNode["text"]) is { Length: > 0 } interim)
             InputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
-                interim, true, ReadOffset(interimNode["startOffset"]), ReadOffset(interimNode["endOffset"])));
+                interim, true, ReadOffset(interimNode["startOffset"]), ReadOffset(interimNode["endOffset"]),
+                ReadFinished(interimNode)));
         if (content["inputTranscription"] is JsonObject inputNode &&
             ReadText(inputNode["text"]) is { Length: > 0 } input)
             InputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
-                input, false, ReadOffset(inputNode["startOffset"]), ReadOffset(inputNode["endOffset"])));
+                input, false, ReadOffset(inputNode["startOffset"]), ReadOffset(inputNode["endOffset"]),
+                ReadFinished(inputNode)));
         if (content["outputTranscription"] is JsonObject outputNode &&
             ReadText(outputNode["text"]) is { Length: > 0 } output)
             OutputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
-                output, false, ReadOffset(outputNode["startOffset"]), ReadOffset(outputNode["endOffset"])));
+                output, false, ReadOffset(outputNode["startOffset"]), ReadOffset(outputNode["endOffset"]),
+                ReadFinished(outputNode)));
         if (content["turnComplete"] is JsonValue turnComplete &&
             turnComplete.TryGetValue<bool>(out var completed) && completed)
             TurnCompleted?.Invoke(this, EventArgs.Empty);
@@ -245,8 +273,28 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
             : 0;
     }
 
-    private static long ReadOffset(JsonNode? node) =>
-        node is JsonValue value && value.TryGetValue<string>(out var text) ? ParseDurationMicroseconds(text) : 0;
+    private static long ReadOffset(JsonNode? node)
+    {
+        if (node is JsonValue value)
+        {
+            if (value.TryGetValue<string>(out var text)) return ParseDurationMicroseconds(text);
+            if (value.TryGetValue<double>(out var seconds))
+                return seconds > 0 ? (long)Math.Round(seconds * 1_000_000d) : 0;
+        }
+        if (node is JsonObject duration)
+            return ReadInteger(duration["seconds"]) * 1_000_000L + ReadInteger(duration["nanos"]) / 1_000L;
+        return 0;
+    }
+
+    private static long ReadInteger(JsonNode? node)
+    {
+        if (node is not JsonValue value) return 0;
+        if (value.TryGetValue<long>(out var number)) return number;
+        return value.TryGetValue<string>(out var text) && long.TryParse(text, out number) ? number : 0;
+    }
+
+    private static bool ReadFinished(JsonObject node) =>
+        node["finished"] is JsonValue value && value.TryGetValue<bool>(out var finished) && finished;
 
     private static string? ReadText(JsonNode? node) =>
         node is JsonValue value && value.TryGetValue<string>(out var text) ? text : null;

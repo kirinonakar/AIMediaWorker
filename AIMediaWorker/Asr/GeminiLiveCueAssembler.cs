@@ -19,6 +19,13 @@ public sealed class GeminiLiveCueAssembler
     private long _activityStart = -1;
     private long _activityEnd = -1;
     private long _fallbackCursor;
+    private readonly SpeechRegionCursor? _regions;
+
+    public GeminiLiveCueAssembler(
+        IReadOnlyList<(long StartMicroseconds, long EndMicroseconds)>? speechRegions = null)
+    {
+        if (speechRegions is { Count: > 0 }) _regions = new SpeechRegionCursor(speechRegions);
+    }
 
     public void AddInput(GeminiLiveTranscription transcription)
     {
@@ -54,6 +61,23 @@ public sealed class GeminiLiveCueAssembler
         }
     }
 
+    /// <summary>True when the turn has source text to pair with its translation.</summary>
+    public bool HasSource => _source.Count > 0 || _interim.Length > 0;
+
+    /// <summary>
+    /// True when the buffered translation has reached a sentence boundary or a
+    /// usable length. Live translation streams continuously, so this lets the
+    /// caller publish a cue without waiting for turnComplete.
+    /// </summary>
+    public bool ShouldFlush()
+    {
+        if (!HasSource || _translation.Length == 0) return false;
+        var text = _translation.ToString().TrimEnd();
+        if (text.Length == 0) return false;
+        if (text.Length >= 60) return true;
+        return text[^1] is '。' or '．' or '.' or '！' or '!' or '？' or '?' or '…';
+    }
+
     /// <summary>Completes the current turn and returns its cue when it has text.</summary>
     public SubtitleCue? CompleteTurn()
     {
@@ -71,7 +95,14 @@ public sealed class GeminiLiveCueAssembler
         var source = Join(segments.Select(segment => segment.Text).Append(interim));
         var translation = Normalize(_translation.ToString());
         _translation.Clear();
-        if (source.Length == 0) return null;
+        if (source.Length == 0)
+        {
+            // The translate model can emit only the translated transcript; keep the
+            // segment usable instead of dropping it.
+            if (translation.Length == 0) return null;
+            source = translation;
+            translation = string.Empty;
+        }
 
         long start = 0, end = 0;
         var timed = segments.Where(segment => segment.Start > 0 || segment.End > 0).ToArray();
@@ -80,11 +111,20 @@ public sealed class GeminiLiveCueAssembler
             start = timed.Min(segment => segment.Start);
             end = timed.Max(segment => segment.End);
         }
-        // Live transcription offsets can be omitted; voice activity offsets and a
-        // sequential fallback keep the cue usable instead of dropping it.
-        if (start <= 0) start = interimStart > 0 ? interimStart : activityStart > 0 ? activityStart : _fallbackCursor;
+        // Live transcription offsets can be omitted; voice activity offsets and the
+        // detected speech regions keep cues aligned to the audio instead of the
+        // chunk start.
+        if (start <= 0) start = interimStart > 0 ? interimStart : activityStart > 0 ? activityStart : 0;
         if (end <= start && activityEnd > start) end = activityEnd;
-        if (end <= start) end = start + Math.Max(1_000_000L, source.Length * 80_000L);
+        if (start <= 0 && _regions is not null)
+        {
+            (start, end) = _regions.Next(EstimateDuration(source));
+        }
+        else
+        {
+            if (start <= 0) start = _fallbackCursor;
+            if (end <= start) end = start + EstimateDuration(source);
+        }
         _fallbackCursor = end + 200_000L;
 
         var cue = new SubtitleCue
@@ -107,6 +147,9 @@ public sealed class GeminiLiveCueAssembler
         _completed.Clear();
         return cues;
     }
+
+    private static long EstimateDuration(string text) =>
+        Math.Max(800_000L, text.Length * 100_000L);
 
     private static string Join(IEnumerable<string> values)
     {

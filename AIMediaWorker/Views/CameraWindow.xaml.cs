@@ -404,6 +404,7 @@ public sealed partial class CameraWindow : Window
         _geminiTranslation = Append(_geminiTranslation, text);
         CaptionTranslationText.Text = _geminiTranslation;
         CaptionTranslationText.Visibility = Visibility.Visible;
+        if (transcription.Finished) _geminiTurnActive = false;
     });
 
     private void OnGeminiTurnCompleted(object? sender, EventArgs e) => DispatcherQueue.TryEnqueue(() =>

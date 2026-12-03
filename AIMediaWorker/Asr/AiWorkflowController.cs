@@ -500,6 +500,8 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             _host.SetStatus(L("GeminiLiveApiKeyMissingMessage"));
             return false;
         }
+        await AppLog.WriteAsync("info", "asr", "GEMINI_LIVE_SUBTITLES_START",
+            $"Generating subtitles for {Path.GetFileName(source)} from {generationStart} microseconds with {settings.Llm.GeminiLiveModel}.");
 
         if (!preserveExisting) _host.BindDocument(document);
         else if (!ReferenceEquals(_host.Document, document)) return false;
@@ -534,16 +536,26 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             LiveTranslateLanguages.Resolve(settings.Llm.TranslationLanguage),
             string.Equals(settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
                 ? null
-                : (LiveTranslateLanguages.TryResolve(settings.Asr.Language, out var sourceLanguage) ? sourceLanguage : null));
+                : (LiveTranslateLanguages.TryResolve(settings.Asr.Language, out var sourceLanguage) ? sourceLanguage : null))
+        {
+            Diagnostic = message => _ = AppLog.WriteAsync("info", "asr", "GEMINI_LIVE_DIAGNOSTIC", message)
+        };
         var service = new GeminiLiveSubtitleService();
         var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(settings.Asr.CrispAsrRuntimeDirectory) ?? "ffmpeg";
         var progress = new Progress<double>(value => SetSubtitleGenerationStatus(value));
+        var loggedFirstCue = false;
         await foreach (var cue in service.TranscribeAsync(ffmpeg, audio.Input, audio.StreamIndex, generationStart,
             durationMicroseconds, options, progress, token).ConfigureAwait(false))
         {
             token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(_host.Document, document)) throw new OperationCanceledException(token);
             if (string.IsNullOrWhiteSpace(cue.Text)) continue;
+            if (!loggedFirstCue)
+            {
+                loggedFirstCue = true;
+                await AppLog.WriteAsync("info", "asr", "GEMINI_LIVE_FIRST_CUE",
+                    $"First Gemini Live cue at {cue.StartMicroseconds} microseconds.");
+            }
             await DispatchSubtitleUiAsync(() =>
             {
                 if (IsAlreadyGeneratedCue(track, new AsrSegment

@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 using AIMediaWorker.Llm;
 using AIMediaWorker.Subtitle;
 
@@ -7,21 +7,27 @@ namespace AIMediaWorker.Asr;
 
 /// <summary>Configuration used when Gemini Live Translate generates a file's subtitles.</summary>
 public sealed record GeminiLiveSubtitleOptions(
-    string ApiKey, string Model, string TargetLanguageCode, string? SourceLanguageCode);
+    string ApiKey, string Model, string TargetLanguageCode, string? SourceLanguageCode)
+{
+    /// <summary>Optional sink for session diagnostics, such as the application log.</summary>
+    public Action<string>? Diagnostic { get; init; }
+}
 
 /// <summary>
 /// Streams a media file's audio through Gemini Live Translate and turns every
-/// translated turn into a subtitle cue. Live sessions have length limits, so the
-/// audio is split into silence-aware chunks and each chunk gets its own session.
+/// completed translated segment into a subtitle cue. Cues are published while the
+/// session is still running, and audio is sent as fast as the socket accepts it.
+/// Live Translation processes a continuous stream rather than user turns, so the
+/// transcription 'finished' flag and punctuation/length boundaries are used
+/// instead of waiting for turnComplete.
 /// </summary>
 public sealed class GeminiLiveSubtitleService
 {
     internal const int SampleRate = 16_000;
     internal const int BytesPerSecond = SampleRate * sizeof(short);
-    internal const int ChunkBytes = BytesPerSecond * 300;          // 5 minutes of audio
-    internal const int MessageBytes = BytesPerSecond / 10;         // 100 ms of audio
-    internal const int MinimumChunkBytes = BytesPerSecond * 240;   // do not split before 4 minutes
-    private const double PacingFactor = 4;                         // stream 4x faster than real time
+    internal const int ChunkBytes = BytesPerSecond * 60;           // 60 seconds of audio per session
+    internal const int MessageBytes = BytesPerSecond / 10;         // 100 ms of audio per message
+    internal const int MinimumChunkBytes = BytesPerSecond * 30;    // do not split before 30 seconds
 
     public async IAsyncEnumerable<SubtitleCue> TranscribeAsync(
         string ffmpeg,
@@ -36,15 +42,20 @@ public sealed class GeminiLiveSubtitleService
         ArgumentException.ThrowIfNullOrWhiteSpace(options.ApiKey);
         var buffer = new List<byte>(ChunkBytes + BytesPerSecond);
         var position = Math.Max(0, startMicroseconds);
-        var decodedMicroseconds = 0L;
+        var emptyChunks = 0;
+
+        void ReportPosition(long absoluteMicroseconds)
+        {
+            if (durationMicroseconds is not { } duration || duration <= startMicroseconds) return;
+            progress?.Report(Math.Clamp(
+                (double)(absoluteMicroseconds - startMicroseconds) / (duration - startMicroseconds), 0, 0.99));
+        }
+
         await foreach (var samples in AsrAudioDecoder.DecodeAsync(ffmpeg, input, startMicroseconds, SampleRate,
             audioStreamIndex, cancellationToken).ConfigureAwait(false))
         {
             cancellationToken.ThrowIfCancellationRequested();
             AppendPcm16(buffer, samples);
-            decodedMicroseconds += samples.Length * 1_000_000L / SampleRate;
-            if (durationMicroseconds is { } duration && duration > startMicroseconds)
-                progress?.Report(Math.Clamp((double)decodedMicroseconds / (duration - startMicroseconds), 0, 0.999));
 
             while (buffer.Count >= ChunkBytes)
             {
@@ -53,8 +64,20 @@ public sealed class GeminiLiveSubtitleService
                 buffer.RemoveRange(0, take);
                 var chunkStart = position;
                 position += BytesToMicroseconds(take);
-                await foreach (var cue in ProcessChunkAsync(chunk, chunkStart, options, cancellationToken).ConfigureAwait(false))
+                if (IsSilent(chunk))
+                {
+                    ReportPosition(position);
+                    continue;
+                }
+                var chunkCues = 0;
+                await foreach (var cue in ProcessChunkAsync(chunk, chunkStart, options, ReportPosition, cancellationToken).ConfigureAwait(false))
+                {
+                    chunkCues++;
                     yield return cue;
+                }
+                emptyChunks = chunkCues == 0 ? emptyChunks + 1 : 0;
+                if (emptyChunks >= 8)
+                    throw new InvalidOperationException("Gemini Live returned no transcription text for eight consecutive chunks.");
             }
         }
 
@@ -62,8 +85,17 @@ public sealed class GeminiLiveSubtitleService
         {
             var tail = buffer.ToArray();
             buffer.Clear();
-            await foreach (var cue in ProcessChunkAsync(tail, position, options, cancellationToken).ConfigureAwait(false))
-                yield return cue;
+            if (!IsSilent(tail))
+            {
+                var tailCues = 0;
+                await foreach (var cue in ProcessChunkAsync(tail, position, options, ReportPosition, cancellationToken).ConfigureAwait(false))
+                {
+                    tailCues++;
+                    yield return cue;
+                }
+                if (tailCues == 0 && ++emptyChunks >= 8)
+                    throw new InvalidOperationException("Gemini Live returned no transcription text.");
+            }
         }
         progress?.Report(1);
     }
@@ -72,94 +104,190 @@ public sealed class GeminiLiveSubtitleService
         byte[] pcm,
         long chunkStartMicroseconds,
         GeminiLiveSubtitleOptions options,
+        Action<long>? reportPosition,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        var assembler = new GeminiLiveCueAssembler();
-        var activity = new ServerActivity(DateTime.UtcNow.Ticks);
-        await using var client = new GeminiLiveTranslateClient();
-        client.InputTranscriptionReceived += (_, transcription) =>
+        var channel = Channel.CreateUnbounded<SubtitleCue>(new UnboundedChannelOptions
         {
-            assembler.AddInput(transcription);
-            activity.Touch();
-        };
-        client.OutputTranscriptionReceived += (_, transcription) =>
+            SingleReader = true,
+            SingleWriter = false,
+            AllowSynchronousContinuations = false
+        });
+        var session = RunSessionAsync(pcm, chunkStartMicroseconds, options, channel.Writer, reportPosition, cancellationToken);
+        try
         {
-            assembler.AddOutput(transcription);
-            activity.Touch();
-        };
-        client.VoiceActivityReceived += (_, voice) =>
-        {
-            assembler.SetVoiceActivity(voice.IsStart, voice.AudioOffsetMicroseconds);
-            activity.Touch();
-        };
-        client.TurnCompleted += (_, _) =>
-        {
-            assembler.CompleteTurn();
-            activity.TurnCompleted();
-            activity.Touch();
-        };
-
-        await client.ConnectAsync(options.ApiKey, options.Model, options.TargetLanguageCode,
-            options.SourceLanguageCode, cancellationToken).ConfigureAwait(false);
-
-        var stopwatch = Stopwatch.StartNew();
-        long streamedMicroseconds = 0;
-        for (var offset = 0; offset < pcm.Length; offset += MessageBytes)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var count = Math.Min(MessageBytes, pcm.Length - offset);
-            await client.SendAudioAsync(pcm.AsMemory(offset, count), cancellationToken).ConfigureAwait(false);
-            streamedMicroseconds += count * 1_000_000L / BytesPerSecond;
-            var target = TimeSpan.FromTicks((long)(streamedMicroseconds * 10 / PacingFactor));
-            var delay = target - stopwatch.Elapsed;
-            if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+            await foreach (var cue in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+                yield return cue;
         }
-
-        await client.SendAudioStreamEndAsync(cancellationToken).ConfigureAwait(false);
-        // Sending four minutes of audio takes far longer than the idle window, so
-        // restart the quiet timer after the flush instead of measuring from the
-        // last event that happened while streaming.
-        activity.Touch();
-        var chunkSeconds = (double)pcm.Length / BytesPerSecond;
-        await WaitForProcessingAsync(activity, TimeSpan.FromSeconds(chunkSeconds + 60), cancellationToken).ConfigureAwait(false);
-        await client.DisconnectAsync(cancellationToken).ConfigureAwait(false);
-
-        foreach (var cue in assembler.TakeCompleted())
+        finally
         {
-            cue.StartMicroseconds += chunkStartMicroseconds;
-            cue.EndMicroseconds += chunkStartMicroseconds;
-            yield return cue;
+            // Observe the session's exception (already surfaced by the channel).
+            try { await session.ConfigureAwait(false); } catch { }
         }
     }
 
-    private static async Task WaitForProcessingAsync(
-        ServerActivity activity, TimeSpan timeout, CancellationToken cancellationToken)
+    private static async Task RunSessionAsync(
+        byte[] pcm,
+        long chunkStartMicroseconds,
+        GeminiLiveSubtitleOptions options,
+        ChannelWriter<SubtitleCue> writer,
+        Action<long>? reportPosition,
+        CancellationToken cancellationToken)
     {
-        var deadline = DateTime.UtcNow + timeout;
-        var turnsBefore = activity.Turns;
+        void Log(string message)
+        {
+            try { options.Diagnostic?.Invoke(message); } catch { }
+        }
+
+        var regions = SpeechRegionDetector.Detect(pcm);
+        var assembler = new GeminiLiveCueAssembler(regions);
+        var state = new SessionState(DateTime.UtcNow.Ticks);
+        Log($"chunk {chunkStartMicroseconds}: {regions.Count} speech regions");
+        var failure = new StrongBox<Exception?>();
+        var expectedDisconnect = new StrongBox<int>(0);
+        using var sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var token = sessionCancellation.Token;
+        var cueCount = 0;
+        var loggedInput = false;
+        var loggedOutput = false;
+
+        void Fail(Exception exception)
+        {
+            Interlocked.CompareExchange(ref failure.Value, exception, null);
+            sessionCancellation.Cancel();
+        }
+
+        void WriteCue()
+        {
+            var cue = assembler.CompleteTurn();
+            if (cue is null) return;
+            cue.StartMicroseconds += chunkStartMicroseconds;
+            cue.EndMicroseconds += chunkStartMicroseconds;
+            if (writer.TryWrite(cue))
+            {
+                if (cueCount == 0) Log($"chunk {chunkStartMicroseconds}: first cue at {cue.StartMicroseconds} microseconds");
+                cueCount++;
+            }
+        }
+
+        try
+        {
+            await using var client = new GeminiLiveTranslateClient();
+            client.Failed += (_, exception) => Fail(exception);
+            client.Disconnected += (_, reason) =>
+            {
+                if (Volatile.Read(ref expectedDisconnect.Value) != 0) return;
+                Fail(new InvalidOperationException(string.IsNullOrWhiteSpace(reason)
+                    ? "The Gemini Live session closed before the chunk was translated."
+                    : reason));
+            };
+            client.InputTranscriptionReceived += (_, transcription) =>
+            {
+                assembler.AddInput(transcription);
+                state.TouchText();
+                if (!loggedInput)
+                {
+                    loggedInput = true;
+                    Log($"chunk {chunkStartMicroseconds}: first input {transcription.Text.Length} chars, finished={transcription.Finished}, offsets={transcription.StartMicroseconds}-{transcription.EndMicroseconds}");
+                }
+            };
+            client.OutputTranscriptionReceived += (_, transcription) =>
+            {
+                assembler.AddOutput(transcription);
+                state.TouchText();
+                if (!loggedOutput)
+                {
+                    loggedOutput = true;
+                    Log($"chunk {chunkStartMicroseconds}: first output {transcription.Text.Length} chars, finished={transcription.Finished}");
+                }
+                // Live translation is continuous and may not send turnComplete;
+                // the 'finished' flag (with punctuation/length as a fallback) ends
+                // a translated segment as soon as it is complete.
+                if ((transcription.Finished || assembler.ShouldFlush()) && assembler.HasSource) WriteCue();
+            };
+            client.VoiceActivityReceived += (_, voice) =>
+            {
+                assembler.SetVoiceActivity(voice.IsStart, voice.AudioOffsetMicroseconds);
+                state.Touch();
+            };
+            client.TurnCompleted += (_, _) =>
+            {
+                if (assembler.HasSource) WriteCue();
+                state.Touch();
+            };
+
+            await client.ConnectAsync(options.ApiKey, options.Model, options.TargetLanguageCode,
+                options.SourceLanguageCode, cancellationToken).ConfigureAwait(false);
+            Log($"chunk {chunkStartMicroseconds}: session ready, {pcm.Length / BytesPerSecond}s audio");
+
+            long streamedMicroseconds = 0;
+            for (var offset = 0; offset < pcm.Length; offset += MessageBytes)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!client.IsOpen)
+                    throw failure.Value ?? new InvalidOperationException("The Gemini Live session closed unexpectedly.");
+                var count = Math.Min(MessageBytes, pcm.Length - offset);
+                await client.SendAudioAsync(pcm.AsMemory(offset, count), token).ConfigureAwait(false);
+                streamedMicroseconds += count * 1_000_000L / BytesPerSecond;
+                reportPosition?.Invoke(chunkStartMicroseconds + streamedMicroseconds);
+            }
+
+            await client.SendAudioStreamEndAsync(token).ConfigureAwait(false);
+            state.Touch();
+            await WaitForProcessingAsync(state, token).ConfigureAwait(false);
+            if (!state.HasText) Log($"chunk {chunkStartMicroseconds}: no transcription text");
+            Volatile.Write(ref expectedDisconnect.Value, 1);
+            await client.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
+            // Flush the last segment even when the model skipped finished/turnComplete.
+            WriteCue();
+            writer.TryComplete();
+            Log($"chunk {chunkStartMicroseconds}: {cueCount} cues, sent {streamedMicroseconds} microseconds");
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && failure.Value is not null)
+        {
+            var exception = failure.Value!;
+            writer.TryComplete(exception);
+            Log($"chunk {chunkStartMicroseconds} failed: {exception.Message}");
+            throw new InvalidOperationException(exception.Message, exception);
+        }
+        catch (Exception exception)
+        {
+            writer.TryComplete(exception);
+            Log($"chunk {chunkStartMicroseconds} failed: {exception.Message}");
+            throw;
+        }
+    }
+
+    private static async Task WaitForProcessingAsync(SessionState state, CancellationToken cancellationToken)
+    {
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(60);
         while (DateTime.UtcNow < deadline)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var turns = activity.Turns;
-            var quiet = DateTime.UtcNow - new DateTime(activity.LastEventTicks, DateTimeKind.Utc);
-            // A turn completed after the flush and the server has gone quiet, or
-            // the chunk contained no speech at all.
-            if (turns > turnsBefore && quiet >= TimeSpan.FromSeconds(3)) return;
-            // Give a slow first turn time to start before declaring the chunk silent.
-            if (turns == turnsBefore && quiet >= TimeSpan.FromSeconds(20)) return;
-            await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            var quiet = DateTime.UtcNow - new DateTime(state.LastEventTicks, DateTimeKind.Utc);
+            if (state.HasText && quiet >= TimeSpan.FromSeconds(5)) return;
+            // Give a slow first segment time to start; a silent or music-only
+            // chunk simply completes without cues instead of failing the file.
+            if (!state.HasText && quiet >= TimeSpan.FromSeconds(30)) return;
+            await Task.Delay(50, cancellationToken).ConfigureAwait(false);
         }
     }
 
-    private sealed class ServerActivity(long initialTicks)
+    private sealed class SessionState(long initialTicks)
     {
         private long _lastEventTicks = initialTicks;
-        private int _turns;
+        private int _hasText;
 
         public long LastEventTicks => Volatile.Read(ref _lastEventTicks);
-        public int Turns => Volatile.Read(ref _turns);
+        public bool HasText => Volatile.Read(ref _hasText) != 0;
+
         public void Touch() => Interlocked.Exchange(ref _lastEventTicks, DateTime.UtcNow.Ticks);
-        public void TurnCompleted() => Interlocked.Increment(ref _turns);
+
+        public void TouchText()
+        {
+            Interlocked.Exchange(ref _hasText, 1);
+            Touch();
+        }
     }
 
     private static void AppendPcm16(List<byte> buffer, float[] samples)
@@ -172,9 +300,19 @@ public sealed class GeminiLiveSubtitleService
         }
     }
 
+    private static bool IsSilent(byte[] pcm)
+    {
+        for (var index = 0; index + 1 < pcm.Length; index += 2)
+        {
+            var sample = (short)(pcm[index] | pcm[index + 1] << 8);
+            if (sample is > 300 or < -300) return false;
+        }
+        return true;
+    }
+
     private static int FindChunkCut(List<byte> buffer)
     {
-        var searchStart = Math.Max(MinimumChunkBytes, ChunkBytes - BytesPerSecond * 20);
+        var searchStart = Math.Max(MinimumChunkBytes, ChunkBytes - BytesPerSecond * 10);
         var best = ChunkBytes;
         var bestRms = double.MaxValue;
         for (var offset = searchStart; offset + MessageBytes <= ChunkBytes; offset += MessageBytes)
@@ -185,7 +323,7 @@ public sealed class GeminiLiveSubtitleService
             best = offset + MessageBytes;
         }
         // Split inside the quietest window only when it is actually quiet;
-        // otherwise fall back to a hard boundary at five minutes.
+        // otherwise fall back to a hard boundary at sixty seconds.
         return bestRms < 1000 ? best : ChunkBytes;
     }
 
