@@ -37,13 +37,36 @@ public sealed class GeminiLiveTranslateTests
     }
 
     [Theory]
-    [InlineData("1.5s", 1_500_000)]
-    [InlineData("0.25s", 250_000)]
-    [InlineData("12s", 12_000_000)]
-    [InlineData("", 0)]
-    [InlineData("invalid", 0)]
-    public void DurationsParseToMicroseconds(string value, long expected) =>
+    [InlineData("1.5s", 1_500_000L)]
+    [InlineData("0.25s", 250_000L)]
+    [InlineData("12s", 12_000_000L)]
+    [InlineData("0s", 0L)]
+    [InlineData("", null)]
+    [InlineData("invalid", null)]
+    [InlineData("-1s", null)]
+    public void DurationsParseToMicroseconds(string value, long? expected) =>
         Assert.Equal(expected, GeminiLiveTranslateClient.ParseDurationMicroseconds(value));
+
+    [Fact]
+    public async Task ReadsExplicitZeroWithoutInventingOffsetsForOtherEvents()
+    {
+        await using var client = new GeminiLiveTranslateClient();
+        var input = new List<GeminiLiveTranscription>();
+        var voice = new List<GeminiLiveVoiceActivity>();
+        client.InputTranscriptionReceived += (_, message) => input.Add(message);
+        client.VoiceActivityReceived += (_, message) => voice.Add(message);
+
+        client.HandleServerMessage("""{"voiceActivity":{"type":"ACTIVITY_START"}}""");
+        client.HandleServerMessage("""{"voiceActivity":{"type":"ACTIVITY_START","audioOffset":"0s"},"serverContent":{"inputTranscription":{"text":"First","startOffset":"0s"}}}""");
+        client.HandleServerMessage("""{"serverContent":{"inputTranscription":{"text":"Second","endOffset":{"seconds":"5","nanos":250000000}}}}""");
+
+        Assert.Equal(new GeminiLiveVoiceActivity(true, 0), Assert.Single(voice));
+        Assert.Collection(input, message => Assert.Equal(0L, message.StartMicroseconds), message =>
+        {
+            Assert.Null(message.StartMicroseconds);
+            Assert.Equal(5_250_000L, message.EndMicroseconds);
+        });
+    }
 
     [Theory]
     [InlineData("English", "en")]

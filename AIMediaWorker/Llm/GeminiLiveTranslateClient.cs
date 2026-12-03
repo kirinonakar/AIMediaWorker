@@ -8,7 +8,7 @@ namespace AIMediaWorker.Llm;
 
 /// <summary>One transcription chunk returned by a Gemini Live session.</summary>
 public sealed record GeminiLiveTranscription(
-    string Text, bool IsInterim, long StartMicroseconds = 0, long EndMicroseconds = 0, bool Finished = false);
+    string Text, bool IsInterim, long? StartMicroseconds = null, long? EndMicroseconds = null, bool Finished = false);
 
 /// <summary>A speech activity boundary reported with its audio offset.</summary>
 public sealed record GeminiLiveVoiceActivity(bool IsStart, long AudioOffsetMicroseconds);
@@ -222,7 +222,7 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
         }
     }
 
-    private void HandleServerMessage(string json)
+    internal void HandleServerMessage(string json)
     {
         JsonNode? root;
         try { root = JsonNode.Parse(json); }
@@ -235,9 +235,9 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
         }
         if (root?["voiceActivity"] is JsonObject activity)
         {
-            var isStart = string.Equals(ReadText(activity["type"]), "ACTIVITY_START", StringComparison.OrdinalIgnoreCase);
-            VoiceActivityReceived?.Invoke(this, new GeminiLiveVoiceActivity(isStart, ReadOffset(activity["audioOffset"])));
-            return;
+            var type = ReadText(activity["type"]);
+            if ((type is "ACTIVITY_START" or "ACTIVITY_END") && ReadOffset(activity["audioOffset"]) is { } offset)
+                VoiceActivityReceived?.Invoke(this, new GeminiLiveVoiceActivity(type == "ACTIVITY_START", offset));
         }
         if (root?["serverContent"] is not JsonObject content) return;
 
@@ -251,46 +251,58 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
             InputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
                 input, false, ReadOffset(inputNode["startOffset"]), ReadOffset(inputNode["endOffset"]),
                 ReadFinished(inputNode)));
-        if (content["outputTranscription"] is JsonObject outputNode &&
-            ReadText(outputNode["text"]) is { Length: > 0 } output)
-            OutputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
-                output, false, ReadOffset(outputNode["startOffset"]), ReadOffset(outputNode["endOffset"]),
-                ReadFinished(outputNode)));
+        if (content["outputTranscription"] is JsonObject outputNode)
+        {
+            var output = ReadText(outputNode["text"]) ?? string.Empty;
+            var finished = ReadFinished(outputNode);
+            if (output.Length > 0 || finished)
+                OutputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
+                    output, false, ReadOffset(outputNode["startOffset"]), ReadOffset(outputNode["endOffset"]), finished));
+        }
         if (content["turnComplete"] is JsonValue turnComplete &&
             turnComplete.TryGetValue<bool>(out var completed) && completed)
             TurnCompleted?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Parses a protobuf JSON duration such as "1.5s" into microseconds.</summary>
-    internal static long ParseDurationMicroseconds(string? value)
+    internal static long? ParseDurationMicroseconds(string? value)
     {
         var text = value?.Trim();
-        if (string.IsNullOrEmpty(text)) return 0;
+        if (string.IsNullOrEmpty(text)) return null;
         if (text.EndsWith('s')) text = text[..^1];
-        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds) &&
-               double.IsFinite(seconds) && seconds > 0
-            ? (long)Math.Round(seconds * 1_000_000d)
-            : 0;
+        return double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var seconds)
+            ? SecondsToMicroseconds(seconds)
+            : null;
     }
 
-    private static long ReadOffset(JsonNode? node)
+    private static long? ReadOffset(JsonNode? node)
     {
         if (node is JsonValue value)
         {
             if (value.TryGetValue<string>(out var text)) return ParseDurationMicroseconds(text);
-            if (value.TryGetValue<double>(out var seconds))
-                return seconds > 0 ? (long)Math.Round(seconds * 1_000_000d) : 0;
+            if (value.TryGetValue<double>(out var seconds)) return SecondsToMicroseconds(seconds);
         }
         if (node is JsonObject duration)
-            return ReadInteger(duration["seconds"]) * 1_000_000L + ReadInteger(duration["nanos"]) / 1_000L;
-        return 0;
+        {
+            var seconds = ReadInteger(duration["seconds"]);
+            var nanos = ReadInteger(duration["nanos"]);
+            if (seconds is not null || nanos is not null)
+                return SecondsToMicroseconds(seconds.GetValueOrDefault() + nanos.GetValueOrDefault() / 1_000_000_000d);
+        }
+        return null;
     }
 
-    private static long ReadInteger(JsonNode? node)
+    private static long? SecondsToMicroseconds(double seconds)
     {
-        if (node is not JsonValue value) return 0;
+        var microseconds = Math.Round(seconds * 1_000_000d);
+        return microseconds >= 0 && microseconds < long.MaxValue ? (long)microseconds : null;
+    }
+
+    private static long? ReadInteger(JsonNode? node)
+    {
+        if (node is not JsonValue value) return null;
         if (value.TryGetValue<long>(out var number)) return number;
-        return value.TryGetValue<string>(out var text) && long.TryParse(text, out number) ? number : 0;
+        return value.TryGetValue<string>(out var text) && long.TryParse(text, out number) ? number : null;
     }
 
     private static bool ReadFinished(JsonObject node) =>

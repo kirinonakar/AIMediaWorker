@@ -13,7 +13,7 @@ public sealed class GeminiLiveCueAssemblerTests
         assembler.AddInput(new GeminiLiveTranscription("こんにちは", false, 1_000_000, 2_500_000));
         assembler.AddOutput(new GeminiLiveTranscription("안녕하세요", false));
 
-        var cue = assembler.CompleteTurn();
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
 
         Assert.NotNull(cue);
         Assert.Equal("こんにちは", cue!.Text);
@@ -31,7 +31,7 @@ public sealed class GeminiLiveCueAssemblerTests
         assembler.AddOutput(new GeminiLiveTranscription("これは", false));
         assembler.AddOutput(new GeminiLiveTranscription("テストです", false));
 
-        var cue = assembler.CompleteTurn();
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
 
         Assert.Equal("これはテストです", cue!.TranslatedText);
     }
@@ -44,7 +44,7 @@ public sealed class GeminiLiveCueAssemblerTests
         assembler.SetVoiceActivity(false, 7_000_000);
         assembler.AddInput(new GeminiLiveTranscription("발화", false));
 
-        var cue = assembler.CompleteTurn();
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
 
         Assert.Equal(4_000_000, cue!.StartMicroseconds);
         Assert.Equal(7_000_000, cue.EndMicroseconds);
@@ -56,7 +56,7 @@ public sealed class GeminiLiveCueAssemblerTests
         var assembler = new GeminiLiveCueAssembler();
         assembler.AddInput(new GeminiLiveTranscription("임시", true, 1_000_000));
 
-        var cue = assembler.CompleteTurn();
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
 
         Assert.Equal("임시", cue!.Text);
         Assert.Equal(1_000_000, cue.StartMicroseconds);
@@ -69,7 +69,7 @@ public sealed class GeminiLiveCueAssemblerTests
         var assembler = new GeminiLiveCueAssembler();
         assembler.AddOutput(new GeminiLiveTranscription("번역만", false));
 
-        var cue = assembler.CompleteTurn();
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
 
         Assert.NotNull(cue);
         Assert.Equal("번역만", cue!.Text);
@@ -84,7 +84,7 @@ public sealed class GeminiLiveCueAssemblerTests
         assembler.AddOutput(new GeminiLiveTranscription("번역입니다.", false));
 
         Assert.True(assembler.ShouldFlush());
-        var cue = assembler.CompleteTurn();
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
         Assert.Equal("번역입니다.", cue!.TranslatedText);
     }
 
@@ -100,27 +100,86 @@ public sealed class GeminiLiveCueAssemblerTests
     }
 
     [Fact]
-    public void AlignsCuesToDetectedSpeechRegionsWhenOffsetsAreMissing()
+    public void AlignsUntimedCuesToSeparatedSpeechRegions()
     {
-        var assembler = new GeminiLiveCueAssembler([(2_000_000L, 4_000_000L), (6_000_000L, 8_000_000L)]);
-        assembler.AddInput(new GeminiLiveTranscription("원문", false));
-        assembler.AddOutput(new GeminiLiveTranscription("번역.", false));
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("First cue", false));
+        assembler.CompleteTurn();
+        assembler.AddInput(new GeminiLiveTranscription("Second cue", false));
 
-        var cue = assembler.CompleteTurn();
+        var cues = assembler.FinishChunk(12_000_000, [(2_000_000, 4_000_000), (6_000_000, 8_000_000)]);
 
-        Assert.NotNull(cue);
-        Assert.Equal(2_000_000, cue!.StartMicroseconds);
-        Assert.InRange(cue.EndMicroseconds, 2_800_000, 4_000_000);
+        Assert.Collection(cues,
+            cue => Assert.Equal((2_000_000L, 4_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((6_000_000L, 8_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)));
     }
 
     [Fact]
-    public void TakeCompletedReturnsEachCueOnce()
+    public void UsesLateVoiceActivityInAudioOrderAndPreservesZero()
     {
         var assembler = new GeminiLiveCueAssembler();
-        assembler.AddInput(new GeminiLiveTranscription("하나", false, 0, 1_000_000));
+        assembler.SetVoiceActivity(true, 0);
+        assembler.AddInput(new GeminiLiveTranscription("First cue", false));
         assembler.CompleteTurn();
+        assembler.SetVoiceActivity(false, 2_000_000);
+        assembler.SetVoiceActivity(true, 6_000_000);
+        assembler.SetVoiceActivity(false, 8_000_000);
+        assembler.AddInput(new GeminiLiveTranscription("Second cue", false));
 
-        Assert.Single(assembler.TakeCompleted());
-        Assert.Empty(assembler.TakeCompleted());
+        var cues = assembler.FinishChunk(12_000_000, [(1_000_000, 10_000_000)]);
+
+        Assert.Collection(cues,
+            cue => Assert.Equal((0L, 2_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((6_000_000L, 8_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)));
     }
+
+    [Fact]
+    public void PreservesExplicitZeroAndKeepsUntimedCuesBetweenAnchors()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("First cue", false, 0, 4_000_000));
+        assembler.CompleteTurn();
+        assembler.AddInput(new GeminiLiveTranscription("Second cue", false));
+        assembler.CompleteTurn();
+        assembler.AddInput(new GeminiLiveTranscription("Third cue", false, 9_000_000, 11_000_000));
+
+        var cues = assembler.FinishChunk(12_000_000, [(2_000_000, 3_000_000), (6_000_000, 8_000_000), (9_000_000, 11_000_000)]);
+
+        Assert.Collection(cues,
+            cue => Assert.Equal((0L, 4_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((6_000_000L, 8_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((9_000_000L, 11_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)));
+    }
+
+    [Fact]
+    public void DividesContinuousSpeechWithoutAccumulatingDurationEstimates()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("short", false));
+        assembler.CompleteTurn();
+        assembler.AddInput(new GeminiLiveTranscription("longer cue", false));
+        assembler.CompleteTurn();
+        assembler.AddInput(new GeminiLiveTranscription("final", false));
+
+        var cues = assembler.FinishChunk(60_000_000, [(10_000_000, 50_000_000)]);
+
+        Assert.Collection(cues,
+            cue => Assert.Equal((10_000_000L, 20_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((20_000_000L, 40_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)),
+            cue => Assert.Equal((40_000_000L, 50_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds)));
+    }
+
+    [Fact]
+    public void RejectsOffsetsOutsideTheChunkAndUsesOnlySourceAudioTime()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("Source", false, 80_000_000, 85_000_000));
+        assembler.AddOutput(new GeminiLiveTranscription("Translation", false, 1_000_000, 3_000_000));
+
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, [(6_000_000, 8_000_000)]));
+
+        Assert.Equal((6_000_000L, 8_000_000L), (cue.StartMicroseconds, cue.EndMicroseconds));
+        Assert.Empty(assembler.FinishChunk(10_000_000, []));
+    }
+
 }

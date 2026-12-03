@@ -1,3 +1,5 @@
+using AIMediaWorker.Subtitle;
+
 namespace AIMediaWorker.Asr;
 
 /// <summary>
@@ -58,42 +60,100 @@ public static class SpeechRegionDetector
     }
 }
 
-/// <summary>Maps cues to detected speech regions when the server omits timestamps.</summary>
-internal sealed class SpeechRegionCursor
+/// <summary>Maps untimed cues to speech between successive source transcription offsets.</summary>
+internal static class SpeechRegionTiming
 {
-    private readonly IReadOnlyList<(long Start, long End)> _regions;
-    private int _index;
-    private long _position;
-
-    public SpeechRegionCursor(IReadOnlyList<(long Start, long End)> regions)
+    public static void Align(
+        IReadOnlyList<(SubtitleCue Cue, long? Start, long? End)> cues,
+        IReadOnlyList<(long Start, long End)> voiceRegions,
+        IReadOnlyList<(long Start, long End)> speechRegions,
+        long duration)
     {
-        _regions = regions;
-        _position = regions.Count > 0 ? regions[0].Start : 0;
+        var first = 0;
+        var start = 0L;
+        var exactStart = false;
+        for (var index = 0; index < cues.Count; index++)
+        {
+            var (_, cueStart, cueEnd) = cues[index];
+            // Leave room for cues between anchors and ignore overlapping or out-of-chunk offsets.
+            var latestAnchor = duration - (cues.Count - index);
+            if (cueStart is { } left && left >= start + index - first && left <= latestAnchor &&
+                (cueEnd is null || left < cueEnd))
+            {
+                AlignRun(index, left, exactEnd: false);
+                first = index;
+                start = left;
+                exactStart = true;
+            }
+            if (cueEnd is { } right && right >= start + index - first + 1 && right <= latestAnchor + 1)
+            {
+                AlignRun(index + 1, right, exactEnd: true);
+                first = index + 1;
+                start = right;
+                exactStart = false;
+            }
+        }
+        AlignRun(cues.Count, duration, exactEnd: false);
+
+        void AlignRun(int limit, long end, bool exactEnd)
+        {
+            var count = limit - first;
+            if (count == 0) return;
+            var voice = Clip(voiceRegions, start, end);
+            var local = Clip(speechRegions, start, end);
+            var regions = voice.Count == count || (voice.Count >= count && local.Count != count) || local.Count == 0
+                ? voice : local;
+            if (regions.Count == 0) regions.Add((start, end));
+
+            // Matching counts preserve each pause. Otherwise, divide speaking time
+            // by text length so the estimate stays within the detected speech.
+            var totalWeight = 0L;
+            for (var index = first; index < limit; index++) totalWeight += cues[index].Cue.Text.Length;
+            var totalSpeech = regions.Sum(region => region.End - region.Start);
+            var weight = 0L;
+            var previousEnd = start;
+            for (var index = first; index < limit; index++)
+            {
+                var cue = cues[index].Cue;
+                var cueStart = regions.Count == count
+                    ? regions[index - first].Start
+                    : MapSpeechOffset(regions, totalSpeech * weight / totalWeight, isStart: true);
+                weight += cue.Text.Length;
+                var cueEnd = regions.Count == count
+                    ? regions[index - first].End
+                    : MapSpeechOffset(regions, totalSpeech * weight / totalWeight, isStart: false);
+                if (exactStart && index == first) cueStart = start;
+                if (exactEnd && index == limit - 1) cueEnd = end;
+
+                var latestEnd = Math.Max(start + 1, end - (limit - index - 1));
+                cue.StartMicroseconds = Math.Min(Math.Max(cueStart, previousEnd), latestEnd - 1);
+                cue.EndMicroseconds = Math.Clamp(cueEnd, cue.StartMicroseconds + 1, latestEnd);
+                previousEnd = cue.EndMicroseconds;
+            }
+        }
     }
 
-    public (long Start, long End) Next(long estimatedDuration)
+    private static List<(long Start, long End)> Clip(
+        IReadOnlyList<(long Start, long End)> regions, long start, long end)
     {
-        if (estimatedDuration <= 0) estimatedDuration = 1_000_000;
-        if (_regions.Count == 0)
+        var clipped = new List<(long Start, long End)>();
+        foreach (var region in regions)
         {
-            var fallback = _position;
-            _position += estimatedDuration + 200_000;
-            return (fallback, fallback + estimatedDuration);
+            var left = Math.Max(start, region.Start);
+            var right = Math.Min(end, region.End);
+            if (right > left) clipped.Add((left, right));
         }
+        return clipped;
+    }
 
-        while (_index < _regions.Count && _regions[_index].End <= _position) _index++;
-        if (_index >= _regions.Count)
+    private static long MapSpeechOffset(IReadOnlyList<(long Start, long End)> regions, long offset, bool isStart)
+    {
+        foreach (var (start, end) in regions)
         {
-            var after = Math.Max(_position, _regions[^1].End);
-            _position = after + estimatedDuration + 200_000;
-            return (after, after + estimatedDuration);
+            var length = end - start;
+            if (offset < length || (offset == length && !isStart)) return start + offset;
+            offset -= length;
         }
-
-        var region = _regions[_index];
-        var start = Math.Max(_position, region.Start);
-        var end = Math.Min(region.End, start + estimatedDuration);
-        if (end <= start) end = Math.Min(region.End, start + 200_000);
-        _position = end + 100_000;
-        return (start, end);
+        return regions[^1].End;
     }
 }

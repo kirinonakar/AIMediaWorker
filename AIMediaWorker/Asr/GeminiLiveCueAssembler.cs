@@ -5,27 +5,21 @@ using AIMediaWorker.Subtitle;
 namespace AIMediaWorker.Asr;
 
 /// <summary>
-/// Turns Gemini Live transcription events into subtitle cues. Live translation
-/// reports the source speech and the translated speech as separate streams for
-/// every turn, so a cue is complete when the server finishes that turn.
+/// Pairs Gemini Live transcriptions and aligns the completed cues to the source audio.
 /// </summary>
 public sealed class GeminiLiveCueAssembler
 {
-    private readonly List<(string Text, long Start, long End)> _source = [];
+    private readonly List<string> _source = [];
     private readonly StringBuilder _translation = new();
-    private readonly List<SubtitleCue> _completed = [];
+    private readonly List<(SubtitleCue Cue, long? Start, long? End)> _completed = [];
+    private readonly List<(long Start, long End)> _voiceRegions = [];
     private string _interim = string.Empty;
-    private long _interimStart;
-    private long _activityStart = -1;
-    private long _activityEnd = -1;
-    private long _fallbackCursor;
-    private readonly SpeechRegionCursor? _regions;
-
-    public GeminiLiveCueAssembler(
-        IReadOnlyList<(long StartMicroseconds, long EndMicroseconds)>? speechRegions = null)
-    {
-        if (speechRegions is { Count: > 0 }) _regions = new SpeechRegionCursor(speechRegions);
-    }
+    private long? _interimStart;
+    private long? _interimEnd;
+    private long? _sourceStart;
+    private long? _sourceEnd;
+    private long? _activityStart;
+    private bool _translationFinished;
 
     public void AddInput(GeminiLiveTranscription transcription)
     {
@@ -34,30 +28,36 @@ public sealed class GeminiLiveCueAssembler
         if (transcription.IsInterim)
         {
             _interim = text;
-            if (transcription.StartMicroseconds > 0) _interimStart = transcription.StartMicroseconds;
+            _interimStart = transcription.StartMicroseconds ?? _interimStart;
+            _interimEnd = transcription.EndMicroseconds ?? _interimEnd;
             return;
         }
+        IncludeSourceOffsets(transcription.StartMicroseconds ?? _interimStart, transcription.EndMicroseconds ?? _interimEnd);
         _interim = string.Empty;
-        _interimStart = 0;
-        _source.Add((text, transcription.StartMicroseconds, transcription.EndMicroseconds));
+        _interimStart = null;
+        _interimEnd = null;
+        _source.Add(text);
     }
 
     public void AddOutput(GeminiLiveTranscription transcription)
     {
         var text = Normalize(transcription.Text);
         if (text.Length > 0) AppendWithSpacing(_translation, text);
+        _translationFinished |= transcription.Finished;
     }
 
     public void SetVoiceActivity(bool isStart, long audioOffsetMicroseconds)
     {
         if (isStart)
         {
-            _activityStart = Math.Max(0, audioOffsetMicroseconds);
-            _activityEnd = -1;
+            _activityStart = audioOffsetMicroseconds;
         }
         else
         {
-            _activityEnd = Math.Max(0, audioOffsetMicroseconds);
+            if (_activityStart is { } start && audioOffsetMicroseconds > start &&
+                (_voiceRegions.Count == 0 || start >= _voiceRegions[^1].End))
+                _voiceRegions.Add((start, audioOffsetMicroseconds));
+            _activityStart = null;
         }
     }
 
@@ -72,84 +72,62 @@ public sealed class GeminiLiveCueAssembler
     public bool ShouldFlush()
     {
         if (!HasSource || _translation.Length == 0) return false;
-        var text = _translation.ToString().TrimEnd();
-        if (text.Length == 0) return false;
-        if (text.Length >= 60) return true;
-        return text[^1] is '。' or '．' or '.' or '！' or '!' or '？' or '?' or '…';
+        if (_translationFinished || _translation.Length >= 60) return true;
+        return _translation[^1] is '。' or '．' or '.' or '！' or '!' or '？' or '?' or '…';
     }
 
-    /// <summary>Completes the current turn and returns its cue when it has text.</summary>
-    public SubtitleCue? CompleteTurn()
+    /// <summary>Buffers one cue so late speech boundaries can still be used for its timing.</summary>
+    public void CompleteTurn()
     {
-        var segments = _source.ToArray();
-        var interim = _interim;
-        var interimStart = _interimStart;
-        var activityStart = _activityStart;
-        var activityEnd = _activityEnd;
+        var source = Join(_source.Append(_interim));
+        IncludeSourceOffsets(_interimStart, _interimEnd);
+        var start = _sourceStart;
+        var end = _sourceEnd;
         _source.Clear();
         _interim = string.Empty;
-        _interimStart = 0;
-        _activityStart = -1;
-        _activityEnd = -1;
+        _interimStart = null;
+        _interimEnd = null;
+        _sourceStart = null;
+        _sourceEnd = null;
 
-        var source = Join(segments.Select(segment => segment.Text).Append(interim));
-        var translation = Normalize(_translation.ToString());
+        var translation = _translation.ToString();
         _translation.Clear();
+        _translationFinished = false;
         if (source.Length == 0)
         {
             // The translate model can emit only the translated transcript; keep the
             // segment usable instead of dropping it.
-            if (translation.Length == 0) return null;
+            if (translation.Length == 0) return;
             source = translation;
             translation = string.Empty;
         }
 
-        long start = 0, end = 0;
-        var timed = segments.Where(segment => segment.Start > 0 || segment.End > 0).ToArray();
-        if (timed.Length > 0)
-        {
-            start = timed.Min(segment => segment.Start);
-            end = timed.Max(segment => segment.End);
-        }
-        // Live transcription offsets can be omitted; voice activity offsets and the
-        // detected speech regions keep cues aligned to the audio instead of the
-        // chunk start.
-        if (start <= 0) start = interimStart > 0 ? interimStart : activityStart > 0 ? activityStart : 0;
-        if (end <= start && activityEnd > start) end = activityEnd;
-        if (start <= 0 && _regions is not null)
-        {
-            (start, end) = _regions.Next(EstimateDuration(source));
-        }
-        else
-        {
-            if (start <= 0) start = _fallbackCursor;
-            if (end <= start) end = start + EstimateDuration(source);
-        }
-        _fallbackCursor = end + 200_000L;
-
         var cue = new SubtitleCue
         {
-            StartMicroseconds = Math.Max(0, start),
-            EndMicroseconds = Math.Max(start + 1, end),
             Text = source,
             TranslatedText = translation.Length > 0 ? translation : null,
             Source = SubtitleCueSource.AutomaticSpeechRecognition
         };
-        _completed.Add(cue);
-        return cue;
+        _completed.Add((cue, start, end));
     }
 
-    /// <summary>Returns the cues completed since the previous call.</summary>
-    public IReadOnlyList<SubtitleCue> TakeCompleted()
+    public IReadOnlyList<SubtitleCue> FinishChunk(
+        long durationMicroseconds, IReadOnlyList<(long Start, long End)> speechRegions)
     {
-        if (_completed.Count == 0) return [];
-        var cues = _completed.ToArray();
+        CompleteTurn();
+        SpeechRegionTiming.Align(_completed, _voiceRegions, speechRegions, durationMicroseconds);
+        var cues = _completed.Select(item => item.Cue).ToArray();
         _completed.Clear();
+        _voiceRegions.Clear();
+        _activityStart = null;
         return cues;
     }
 
-    private static long EstimateDuration(string text) =>
-        Math.Max(800_000L, text.Length * 100_000L);
+    private void IncludeSourceOffsets(long? start, long? end)
+    {
+        if (start is { } left && (_sourceStart is null || left < _sourceStart)) _sourceStart = left;
+        if (end is { } right && (_sourceEnd is null || right > _sourceEnd)) _sourceEnd = right;
+    }
 
     private static string Join(IEnumerable<string> values)
     {

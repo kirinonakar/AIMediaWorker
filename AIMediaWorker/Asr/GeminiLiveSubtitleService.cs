@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Threading.Channels;
 using AIMediaWorker.Llm;
 using AIMediaWorker.Subtitle;
 
@@ -15,8 +14,8 @@ public sealed record GeminiLiveSubtitleOptions(
 
 /// <summary>
 /// Streams a media file's audio through Gemini Live Translate and turns every
-/// completed translated segment into a subtitle cue. Cues are published while the
-/// session is still running, and audio is sent as fast as the socket accepts it.
+/// completed translated segment into a subtitle cue. Cues are published after
+/// aligning each session's transcriptions to its source audio.
 /// Live Translation processes a continuous stream rather than user turns, so the
 /// transcription 'finished' flag and punctuation/length boundaries are used
 /// instead of waiting for turnComplete.
@@ -69,13 +68,9 @@ public sealed class GeminiLiveSubtitleService
                     ReportPosition(position);
                     continue;
                 }
-                var chunkCues = 0;
-                await foreach (var cue in ProcessChunkAsync(chunk, chunkStart, options, ReportPosition, cancellationToken).ConfigureAwait(false))
-                {
-                    chunkCues++;
-                    yield return cue;
-                }
-                emptyChunks = chunkCues == 0 ? emptyChunks + 1 : 0;
+                var chunkCues = await ProcessChunkAsync(chunk, chunkStart, options, ReportPosition, cancellationToken).ConfigureAwait(false);
+                foreach (var cue in chunkCues) yield return cue;
+                emptyChunks = chunkCues.Count == 0 ? emptyChunks + 1 : 0;
                 if (emptyChunks >= 8)
                     throw new InvalidOperationException("Gemini Live returned no transcription text for eight consecutive chunks.");
             }
@@ -87,50 +82,19 @@ public sealed class GeminiLiveSubtitleService
             buffer.Clear();
             if (!IsSilent(tail))
             {
-                var tailCues = 0;
-                await foreach (var cue in ProcessChunkAsync(tail, position, options, ReportPosition, cancellationToken).ConfigureAwait(false))
-                {
-                    tailCues++;
-                    yield return cue;
-                }
-                if (tailCues == 0 && ++emptyChunks >= 8)
+                var tailCues = await ProcessChunkAsync(tail, position, options, ReportPosition, cancellationToken).ConfigureAwait(false);
+                foreach (var cue in tailCues) yield return cue;
+                if (tailCues.Count == 0 && ++emptyChunks >= 8)
                     throw new InvalidOperationException("Gemini Live returned no transcription text.");
             }
         }
         progress?.Report(1);
     }
 
-    private static async IAsyncEnumerable<SubtitleCue> ProcessChunkAsync(
+    private static async Task<IReadOnlyList<SubtitleCue>> ProcessChunkAsync(
         byte[] pcm,
         long chunkStartMicroseconds,
         GeminiLiveSubtitleOptions options,
-        Action<long>? reportPosition,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        var channel = Channel.CreateUnbounded<SubtitleCue>(new UnboundedChannelOptions
-        {
-            SingleReader = true,
-            SingleWriter = false,
-            AllowSynchronousContinuations = false
-        });
-        var session = RunSessionAsync(pcm, chunkStartMicroseconds, options, channel.Writer, reportPosition, cancellationToken);
-        try
-        {
-            await foreach (var cue in channel.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
-                yield return cue;
-        }
-        finally
-        {
-            // Observe the session's exception (already surfaced by the channel).
-            try { await session.ConfigureAwait(false); } catch { }
-        }
-    }
-
-    private static async Task RunSessionAsync(
-        byte[] pcm,
-        long chunkStartMicroseconds,
-        GeminiLiveSubtitleOptions options,
-        ChannelWriter<SubtitleCue> writer,
         Action<long>? reportPosition,
         CancellationToken cancellationToken)
     {
@@ -140,34 +104,20 @@ public sealed class GeminiLiveSubtitleService
         }
 
         var regions = SpeechRegionDetector.Detect(pcm);
-        var assembler = new GeminiLiveCueAssembler(regions);
+        var assembler = new GeminiLiveCueAssembler();
         var state = new SessionState(DateTime.UtcNow.Ticks);
         Log($"chunk {chunkStartMicroseconds}: {regions.Count} speech regions");
-        var failure = new StrongBox<Exception?>();
-        var expectedDisconnect = new StrongBox<int>(0);
+        Exception? failure = null;
+        var expectedDisconnect = 0;
         using var sessionCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var token = sessionCancellation.Token;
-        var cueCount = 0;
         var loggedInput = false;
         var loggedOutput = false;
 
         void Fail(Exception exception)
         {
-            Interlocked.CompareExchange(ref failure.Value, exception, null);
+            Interlocked.CompareExchange(ref failure, exception, null);
             sessionCancellation.Cancel();
-        }
-
-        void WriteCue()
-        {
-            var cue = assembler.CompleteTurn();
-            if (cue is null) return;
-            cue.StartMicroseconds += chunkStartMicroseconds;
-            cue.EndMicroseconds += chunkStartMicroseconds;
-            if (writer.TryWrite(cue))
-            {
-                if (cueCount == 0) Log($"chunk {chunkStartMicroseconds}: first cue at {cue.StartMicroseconds} microseconds");
-                cueCount++;
-            }
         }
 
         try
@@ -176,7 +126,7 @@ public sealed class GeminiLiveSubtitleService
             client.Failed += (_, exception) => Fail(exception);
             client.Disconnected += (_, reason) =>
             {
-                if (Volatile.Read(ref expectedDisconnect.Value) != 0) return;
+                if (Volatile.Read(ref expectedDisconnect) != 0) return;
                 Fail(new InvalidOperationException(string.IsNullOrWhiteSpace(reason)
                     ? "The Gemini Live session closed before the chunk was translated."
                     : reason));
@@ -184,6 +134,7 @@ public sealed class GeminiLiveSubtitleService
             client.InputTranscriptionReceived += (_, transcription) =>
             {
                 assembler.AddInput(transcription);
+                if (!transcription.IsInterim && assembler.ShouldFlush()) assembler.CompleteTurn();
                 state.TouchText();
                 if (!loggedInput)
                 {
@@ -194,8 +145,9 @@ public sealed class GeminiLiveSubtitleService
             client.OutputTranscriptionReceived += (_, transcription) =>
             {
                 assembler.AddOutput(transcription);
-                state.TouchText();
-                if (!loggedOutput)
+                if (transcription.Text.Length > 0) state.TouchText();
+                else state.Touch();
+                if (!loggedOutput && transcription.Text.Length > 0)
                 {
                     loggedOutput = true;
                     Log($"chunk {chunkStartMicroseconds}: first output {transcription.Text.Length} chars, finished={transcription.Finished}");
@@ -203,7 +155,7 @@ public sealed class GeminiLiveSubtitleService
                 // Live translation is continuous and may not send turnComplete;
                 // the 'finished' flag (with punctuation/length as a fallback) ends
                 // a translated segment as soon as it is complete.
-                if ((transcription.Finished || assembler.ShouldFlush()) && assembler.HasSource) WriteCue();
+                if (assembler.ShouldFlush()) assembler.CompleteTurn();
             };
             client.VoiceActivityReceived += (_, voice) =>
             {
@@ -212,7 +164,7 @@ public sealed class GeminiLiveSubtitleService
             };
             client.TurnCompleted += (_, _) =>
             {
-                if (assembler.HasSource) WriteCue();
+                if (assembler.HasSource) assembler.CompleteTurn();
                 state.Touch();
             };
 
@@ -225,7 +177,7 @@ public sealed class GeminiLiveSubtitleService
             {
                 token.ThrowIfCancellationRequested();
                 if (!client.IsOpen)
-                    throw failure.Value ?? new InvalidOperationException("The Gemini Live session closed unexpectedly.");
+                    throw Volatile.Read(ref failure) ?? new InvalidOperationException("The Gemini Live session closed unexpectedly.");
                 var count = Math.Min(MessageBytes, pcm.Length - offset);
                 await client.SendAudioAsync(pcm.AsMemory(offset, count), token).ConfigureAwait(false);
                 streamedMicroseconds += count * 1_000_000L / BytesPerSecond;
@@ -236,23 +188,27 @@ public sealed class GeminiLiveSubtitleService
             state.Touch();
             await WaitForProcessingAsync(state, token).ConfigureAwait(false);
             if (!state.HasText) Log($"chunk {chunkStartMicroseconds}: no transcription text");
-            Volatile.Write(ref expectedDisconnect.Value, 1);
+            Volatile.Write(ref expectedDisconnect, 1);
             await client.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
-            // Flush the last segment even when the model skipped finished/turnComplete.
-            WriteCue();
-            writer.TryComplete();
-            Log($"chunk {chunkStartMicroseconds}: {cueCount} cues, sent {streamedMicroseconds} microseconds");
+            cancellationToken.ThrowIfCancellationRequested();
+            var cues = assembler.FinishChunk(BytesToMicroseconds(pcm.Length), regions);
+            foreach (var cue in cues)
+            {
+                cue.StartMicroseconds += chunkStartMicroseconds;
+                cue.EndMicroseconds += chunkStartMicroseconds;
+            }
+            if (cues.Count > 0) Log($"chunk {chunkStartMicroseconds}: first cue at {cues[0].StartMicroseconds} microseconds");
+            Log($"chunk {chunkStartMicroseconds}: {cues.Count} cues, sent {streamedMicroseconds} microseconds");
+            return cues;
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && failure.Value is not null)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && Volatile.Read(ref failure) is not null)
         {
-            var exception = failure.Value!;
-            writer.TryComplete(exception);
+            var exception = failure!;
             Log($"chunk {chunkStartMicroseconds} failed: {exception.Message}");
             throw new InvalidOperationException(exception.Message, exception);
         }
         catch (Exception exception)
         {
-            writer.TryComplete(exception);
             Log($"chunk {chunkStartMicroseconds} failed: {exception.Message}");
             throw;
         }
