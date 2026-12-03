@@ -1,3 +1,5 @@
+using System.Text;
+
 namespace AIMediaWorker.Subtitle;
 
 /// <summary>
@@ -54,7 +56,7 @@ public static class SubtitleTextFlow
     public static string CollapseWhitespace(string text)
     {
         if (string.IsNullOrEmpty(text)) return string.Empty;
-        var builder = new System.Text.StringBuilder(text.Length);
+        var builder = new StringBuilder(text.Length);
         var pendingSpace = false;
         foreach (var character in text)
         {
@@ -73,6 +75,36 @@ public static class SubtitleTextFlow
         }
 
         return builder.ToString();
+    }
+
+    /// <summary>Compacts Japanese transcription while preserving spaces within Latin expressions.</summary>
+    internal static string CollapseJapaneseWhitespace(string text)
+    {
+        var result = new StringBuilder(text.Length);
+        var previous = default(Rune);
+        var pendingSpace = false;
+        foreach (var character in text.EnumerateRunes())
+        {
+            if (Rune.IsWhiteSpace(character))
+            {
+                pendingSpace = result.Length > 0;
+                continue;
+            }
+            if (pendingSpace && !IsJapaneseSpacingCharacter(previous) && !IsJapaneseSpacingCharacter(character))
+                result.Append(' ');
+            result.Append(character);
+            pendingSpace = false;
+            previous = character;
+        }
+        return result.ToString();
+    }
+
+    private static bool IsJapaneseSpacingCharacter(Rune character)
+    {
+        var value = character.Value;
+        if (value is >= 0xff10 and <= 0xff19 or >= 0xff21 and <= 0xff3a or >= 0xff41 and <= 0xff5a)
+            return false;
+        return character.IsBmp ? IsUnspaced((char)value) : value is >= 0x20000 and <= 0x2fa1f or >= 0x30000 and <= 0x323af;
     }
 
     private static bool NeedsSpace(char previous, char next)

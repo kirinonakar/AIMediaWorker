@@ -1,4 +1,5 @@
 using AIMediaWorker.Llm;
+using AIMediaWorker.Asr;
 
 namespace AIMediaWorker.Tests;
 
@@ -66,6 +67,21 @@ public sealed class GeminiLiveTranslateTests
             Assert.Null(message.StartMicroseconds);
             Assert.Equal(5_250_000L, message.EndMicroseconds);
         });
+    }
+
+    [Fact]
+    public async Task UsesReportedLanguageForJapaneseTranscriptWithOnlyKanjiAndDigits()
+    {
+        await using var client = new GeminiLiveTranslateClient();
+        var assembler = new GeminiLiveCueAssembler();
+        client.InputTranscriptionReceived += (_, message) => assembler.AddInput(message);
+        client.OutputTranscriptionReceived += (_, message) => assembler.AddOutput(message);
+
+        client.HandleServerMessage("""{"serverContent":{"inputTranscription":{"text":"𠮷 野 3 号","languageCode":"ja-JP"},"outputTranscription":{"text":"길야 3 호","languageCode":"ko"}}}""");
+
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
+        Assert.Equal("𠮷野3号", cue.Text);
+        Assert.Equal("길야 3 호", cue.TranslatedText);
     }
 
     [Theory]

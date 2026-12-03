@@ -8,7 +8,10 @@ namespace AIMediaWorker.Llm;
 
 /// <summary>One transcription chunk returned by a Gemini Live session.</summary>
 public sealed record GeminiLiveTranscription(
-    string Text, bool IsInterim, long? StartMicroseconds = null, long? EndMicroseconds = null, bool Finished = false);
+    string Text, bool IsInterim, long? StartMicroseconds = null, long? EndMicroseconds = null, bool Finished = false)
+{
+    public string? LanguageCode { get; init; }
+}
 
 /// <summary>A speech activity boundary reported with its audio offset.</summary>
 public sealed record GeminiLiveVoiceActivity(bool IsStart, long AudioOffsetMicroseconds);
@@ -243,26 +246,27 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
 
         if (content["interimInputTranscription"] is JsonObject interimNode &&
             ReadText(interimNode["text"]) is { Length: > 0 } interim)
-            InputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
-                interim, true, ReadOffset(interimNode["startOffset"]), ReadOffset(interimNode["endOffset"]),
-                ReadFinished(interimNode)));
+            InputTranscriptionReceived?.Invoke(this, ReadTranscription(interimNode, interim, isInterim: true));
         if (content["inputTranscription"] is JsonObject inputNode &&
             ReadText(inputNode["text"]) is { Length: > 0 } input)
-            InputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
-                input, false, ReadOffset(inputNode["startOffset"]), ReadOffset(inputNode["endOffset"]),
-                ReadFinished(inputNode)));
+            InputTranscriptionReceived?.Invoke(this, ReadTranscription(inputNode, input, isInterim: false));
         if (content["outputTranscription"] is JsonObject outputNode)
         {
             var output = ReadText(outputNode["text"]) ?? string.Empty;
-            var finished = ReadFinished(outputNode);
-            if (output.Length > 0 || finished)
-                OutputTranscriptionReceived?.Invoke(this, new GeminiLiveTranscription(
-                    output, false, ReadOffset(outputNode["startOffset"]), ReadOffset(outputNode["endOffset"]), finished));
+            var transcription = ReadTranscription(outputNode, output, isInterim: false);
+            if (output.Length > 0 || transcription.Finished)
+                OutputTranscriptionReceived?.Invoke(this, transcription);
         }
         if (content["turnComplete"] is JsonValue turnComplete &&
             turnComplete.TryGetValue<bool>(out var completed) && completed)
             TurnCompleted?.Invoke(this, EventArgs.Empty);
     }
+
+    private static GeminiLiveTranscription ReadTranscription(JsonObject node, string text, bool isInterim) =>
+        new(text, isInterim, ReadOffset(node["startOffset"]), ReadOffset(node["endOffset"]), ReadFinished(node))
+        {
+            LanguageCode = ReadText(node["languageCode"])
+        };
 
     /// <summary>Parses a protobuf JSON duration such as "1.5s" into microseconds.</summary>
     internal static long? ParseDurationMicroseconds(string? value)

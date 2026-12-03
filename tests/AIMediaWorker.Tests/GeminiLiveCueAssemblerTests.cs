@@ -37,6 +37,37 @@ public sealed class GeminiLiveCueAssemblerTests
     }
 
     [Fact]
+    public void RemovesJapaneseWordGapsAndKeepsSpacesInsideLatinNames()
+    {
+        var assembler = new GeminiLiveCueAssembler();
+        assembler.AddInput(new GeminiLiveTranscription("第 3 話：「 Open", false));
+        assembler.AddInput(new GeminiLiveTranscription("AI と New", false));
+        assembler.AddInput(new GeminiLiveTranscription(" York の 話 」", true));
+        assembler.AddOutput(new GeminiLiveTranscription("こちら は　", false));
+        assembler.AddOutput(new GeminiLiveTranscription("ＡＩ Media Worker の 第 3 話 です。", false));
+
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
+
+        Assert.Equal("第3話：「OpenAIとNew Yorkの話」", cue.Text);
+        Assert.Equal("こちらはＡＩ Media Workerの第3話です。", cue.TranslatedText);
+    }
+
+    [Fact]
+    public void AppliesConfiguredJapaneseTargetAndKeepsEnglishWordBoundaries()
+    {
+        var assembler = new GeminiLiveCueAssembler(sourceLanguageCode: "en", targetLanguageCode: "ja");
+        assembler.AddInput(new GeminiLiveTranscription("This is (available)", false));
+        assembler.AddInput(new GeminiLiveTranscription("now", false));
+        assembler.AddOutput(new GeminiLiveTranscription("第 3", false));
+        assembler.AddOutput(new GeminiLiveTranscription(" 章", false));
+
+        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
+
+        Assert.Equal("This is (available) now", cue.Text);
+        Assert.Equal("第3章", cue.TranslatedText);
+    }
+
+    [Fact]
     public void UsesVoiceActivityWhenOffsetsAreMissing()
     {
         var assembler = new GeminiLiveCueAssembler();

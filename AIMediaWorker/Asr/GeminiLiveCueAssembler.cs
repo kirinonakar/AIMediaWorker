@@ -7,14 +7,14 @@ namespace AIMediaWorker.Asr;
 /// <summary>
 /// Pairs Gemini Live transcriptions and aligns the completed cues to the source audio.
 /// </summary>
-public sealed class GeminiLiveCueAssembler
+public sealed class GeminiLiveCueAssembler(string? sourceLanguageCode = null, string? targetLanguageCode = null)
 {
-    private readonly List<string> _source = [];
-    private readonly StringBuilder _translation = new();
+    private readonly List<GeminiLiveTranscription> _source = [];
+    private readonly List<GeminiLiveTranscription> _translation = [];
     private readonly List<(SubtitleCue Cue, long? Start, long? End, bool HasAlignedStart)> _completed = [];
     private readonly List<int> _sourceCueIndices = [];
     private readonly List<(long Start, long End)> _voiceRegions = [];
-    private string _interim = string.Empty;
+    private GeminiLiveTranscription? _interim;
     private long? _interimStart;
     private long? _interimEnd;
     private long? _sourceStart;
@@ -24,26 +24,29 @@ public sealed class GeminiLiveCueAssembler
 
     public void AddInput(GeminiLiveTranscription transcription)
     {
-        var text = Normalize(transcription.Text);
-        if (text.Length == 0) return;
+        if (string.IsNullOrWhiteSpace(transcription.Text))
+        {
+            if (!transcription.IsInterim && transcription.Text.Length > 0 && _source.Count > 0)
+                _source.Add(transcription);
+            return;
+        }
         if (transcription.IsInterim)
         {
-            _interim = text;
+            _interim = transcription;
             _interimStart = transcription.StartMicroseconds ?? _interimStart;
             _interimEnd = transcription.EndMicroseconds ?? _interimEnd;
             return;
         }
         IncludeSourceOffsets(transcription.StartMicroseconds ?? _interimStart, transcription.EndMicroseconds ?? _interimEnd);
-        _interim = string.Empty;
+        _interim = null;
         _interimStart = null;
         _interimEnd = null;
-        _source.Add(text);
+        _source.Add(transcription);
     }
 
     public void AddOutput(GeminiLiveTranscription transcription)
     {
-        var text = Normalize(transcription.Text);
-        if (text.Length > 0) AppendWithSpacing(_translation, text);
+        if (transcription.Text.Length > 0) _translation.Add(transcription);
         _translationFinished |= transcription.Finished;
     }
 
@@ -63,7 +66,7 @@ public sealed class GeminiLiveCueAssembler
     }
 
     /// <summary>True when the turn has source text to pair with its translation.</summary>
-    public bool HasSource => _source.Count > 0 || _interim.Length > 0;
+    public bool HasSource => _source.Count > 0 || _interim is not null;
 
     /// <summary>
     /// True when the buffered translation has reached a sentence boundary or a
@@ -72,26 +75,29 @@ public sealed class GeminiLiveCueAssembler
     /// </summary>
     public bool ShouldFlush()
     {
-        if (!HasSource || _translation.Length == 0) return false;
-        if (_translationFinished || _translation.Length >= 60) return true;
-        return _translation[^1] is '。' or '．' or '.' or '！' or '!' or '？' or '?' or '…';
+        if (!HasSource || _translation.Count == 0) return false;
+        var text = JoinTranscription(_translation, targetLanguageCode, translated: true);
+        if (text.Length == 0) return false;
+        if (_translationFinished || text.Length >= 60) return true;
+        return text[^1] is '。' or '．' or '.' or '！' or '!' or '？' or '?' or '…';
     }
 
     /// <summary>Buffers one cue so late speech boundaries can still be used for its timing.</summary>
     public void CompleteTurn()
     {
-        var source = Join(_source.Append(_interim));
+        var source = JoinTranscription(_interim is { } interim ? _source.Append(interim) : _source, sourceLanguageCode,
+            translated: false);
         IncludeSourceOffsets(_interimStart, _interimEnd);
         var start = _sourceStart;
         var end = _sourceEnd;
         _source.Clear();
-        _interim = string.Empty;
+        _interim = null;
         _interimStart = null;
         _interimEnd = null;
         _sourceStart = null;
         _sourceEnd = null;
 
-        var translation = _translation.ToString();
+        var translation = JoinTranscription(_translation, targetLanguageCode, translated: true);
         _translation.Clear();
         _translationFinished = false;
         var hasOriginal = source.Length > 0;
@@ -155,30 +161,30 @@ public sealed class GeminiLiveCueAssembler
         if (end is { } right && (_sourceEnd is null || right > _sourceEnd)) _sourceEnd = right;
     }
 
-    private static string Join(IEnumerable<string> values)
+    private static string JoinTranscription(IEnumerable<GeminiLiveTranscription> fragments, string? languageCode,
+        bool translated)
     {
-        var builder = new StringBuilder();
-        foreach (var value in values)
+        var parts = fragments.Select(fragment => fragment.Text);
+        var raw = string.Concat(parts);
+        var isJapanese = IsJapaneseLanguage(languageCode) || fragments.Any(fragment => IsJapaneseLanguage(fragment.LanguageCode)) ||
+            (string.IsNullOrWhiteSpace(languageCode) && fragments.All(fragment => string.IsNullOrWhiteSpace(fragment.LanguageCode)) &&
+                LiveCaptionDisplaySegmenter.IsJapaneseText(null, raw));
+        // Packet boundaries can occur inside imported words such as "OpenAI".
+        if (isJapanese) return SubtitleTextFlow.CollapseJapaneseWhitespace(raw);
+
+        var builder = new StringBuilder(raw.Length);
+        foreach (var part in parts)
         {
-            if (string.IsNullOrEmpty(value)) continue;
-            if (builder.Length > 0 && !IsNoSpaceBoundary(builder[^1], value[0])) builder.Append(' ');
-            builder.Append(value);
+            var text = SubtitleTextFlow.CollapseWhitespace(part);
+            if (text.Length == 0) continue;
+            if (builder.Length > 0 && !SubtitleTextFlow.IsUnspaced(builder[^1]) && !SubtitleTextFlow.IsUnspaced(text[0]) &&
+                (!translated || !char.IsPunctuation(text[0])))
+                builder.Append(' ');
+            builder.Append(text);
         }
-        return builder.ToString().Trim();
+        return builder.ToString();
     }
 
-    private static void AppendWithSpacing(StringBuilder builder, string text)
-    {
-        if (text.Length == 0) return;
-        if (builder.Length > 0 && !IsNoSpaceBoundary(builder[^1], text[0]) && !char.IsPunctuation(text[0]))
-            builder.Append(' ');
-        builder.Append(text);
-    }
-
-    private static bool IsNoSpaceBoundary(char previous, char next) =>
-        previous is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff' ||
-        next is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff';
-
-    private static string Normalize(string text) =>
-        string.Join(' ', text.Split([' ', '\r', '\n', '\t'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
+    private static bool IsJapaneseLanguage(string? languageCode) =>
+        LiveTranslateLanguages.TryResolve(languageCode, out var code) && (code == "ja" || code.StartsWith("ja-", StringComparison.Ordinal));
 }

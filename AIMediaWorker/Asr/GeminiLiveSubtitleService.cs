@@ -106,7 +106,7 @@ public sealed class GeminiLiveSubtitleService
         }
 
         var regions = SpeechRegionDetector.Detect(pcm);
-        var assembler = new GeminiLiveCueAssembler();
+        var assembler = new GeminiLiveCueAssembler(options.SourceLanguageCode, options.TargetLanguageCode);
         var state = new SessionState(DateTime.UtcNow.Ticks);
         Log($"chunk {chunkStartMicroseconds}: {regions.Count} speech regions");
         Exception? failure = null;
