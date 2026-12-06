@@ -4,7 +4,9 @@
 
 AIMediaWorker is a Windows 10/11 desktop media player and subtitle workstation built with WinUI 3, .NET 11, libmpv, FFmpeg, and the prebuilt CrispASR native runtime loaded directly from C#.
 
-It plays local files, HTTP/HTTPS streams, HLS/DASH sources, and WebDAV media; imports SRT/WebVTT/ASS/SAMI subtitles and edits them on a timeline; captures screenshots and records the desktop with system audio (optional capture only launch); creates offline or live captions with Qwen3-ASR; and translates or summarizes transcripts through local and cloud LLM providers.
+It plays local files, HTTP/HTTPS streams, HLS/DASH sources, and WebDAV media; imports SRT/WebVTT/ASS/SAMI subtitles and edits them on a timeline; captures screenshots and records the desktop with system audio (optional capture only launch); creates offline or live captions with Qwen3-ASR, or live translated captions with Gemini 4 Live Translate, which recognizes and translates audio in a single Live API session; and translates or summarizes transcripts through local and cloud LLM providers.
+
+Gemini 4 Live Translate also runs while media plays: it streams the selected audio track to the Live API at the playback pace, shows each translated segment as soon as it arrives like a Windows caption, and records the finalized segments as editable cues. See [Gemini 4 Live Translate](#gemini-4-live-translate).
 
 Media files can be opened through the picker, command line, folder explorer, playlist, or drag and drop. The side panel contains Explorer, Playlist, WebDAV, and Subtitles tabs.
 
