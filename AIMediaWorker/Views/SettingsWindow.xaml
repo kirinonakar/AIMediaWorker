@@ -167,7 +167,7 @@
                 <TextBlock x:Uid="TranslationLanguageSetting" Grid.Row="4" Text="Translation language" /><TextBox x:Name="TranslationLanguageBox" Grid.Row="4" Grid.Column="1" Style="{StaticResource SettingsCompactTextBoxStyle}" />
                 <TextBlock x:Uid="LiveCaptionEngineSetting" Grid.Row="5" Text="Live caption engine" VerticalAlignment="Center" /><ComboBox x:Name="LiveCaptionEngineCombo" Grid.Row="5" Grid.Column="1" ItemsSource="{x:Bind LiveCaptionEngines}" />
                 <TextBlock x:Uid="GeminiLiveModelSetting" Grid.Row="6" Text="Gemini Live model" VerticalAlignment="Center" /><TextBox x:Name="GeminiLiveModelBox" Grid.Row="6" Grid.Column="1" Style="{StaticResource SettingsCompactTextBoxStyle}" PlaceholderText="gemini-4-live-translate" />
-                <TextBlock x:Uid="GeminiLiveDescription" Grid.Row="7" Grid.ColumnSpan="2" Text="Gemini 4 Live Translate is used only for Windows captions and camera live captions, where it recognizes and translates audio in one Live API session using the Google provider API key. Media playback and batch subtitles always use the local Qwen3 ASR model." TextWrapping="Wrap" Opacity="0.78" />
+                <TextBlock x:Uid="GeminiLiveDescription" Grid.Row="7" Grid.ColumnSpan="2" Text="Gemini 4 Live Translate is used for Windows captions, camera live captions, and video playback. During playback it streams audio at the playback pace to one Live API session, so captions appear live and are recorded as they arrive, using the Google provider API key. Batch subtitle generation always uses the local Qwen3 ASR model." TextWrapping="Wrap" Opacity="0.78" />
             </Grid></StackPanel></Border>
                 </StackPanel></ScrollViewer>
                 </Grid>

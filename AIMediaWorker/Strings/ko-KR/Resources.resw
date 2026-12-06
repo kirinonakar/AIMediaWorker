@@ -243,9 +243,9 @@ SHA-256: {3}
   <data name="LiveCaptionEngineLocalOption"><value>로컬 ASR + LLM 번역</value></data>
   <data name="LiveCaptionEngineGeminiOption"><value>Gemini 4 Live Translate</value></data>
   <data name="GeminiLiveModelSetting.Text"><value>Gemini Live 모델</value></data>
-  <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate는 Windows 자막과 카메라 실시간 자막에서만 사용됩니다. 해당 자막에서 Live API 세션 하나로 음성 인식과 번역을 함께 수행하며 Google 제공자 API 키를 사용합니다. 동영상 재생과 배치 자막은 항상 로컬 Qwen3 ASR 모델을 사용합니다.</value></data>
+  <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate는 Windows 자막, 카메라 실시간 자막, 동영상 재생에서 사용됩니다. 재생 중에는 재생 위치에 맞춰 오디오를 Live API 세션 하나로 전송하므로 자막이 실시간으로 표시되고 그대로 기록되며, Google 제공자 API 키를 사용합니다. 배치 자막은 항상 로컬 Qwen3 ASR 모델을 사용합니다.</value></data>
   <data name="GeminiLiveApiKeyMissingTitle"><value>Google API 키 필요</value></data>
   <data name="GeminiLiveApiKeyMissingMessage"><value>Gemini 4 Live Translate를 사용하려면 AI 설정에서 Google 제공자 API 키를 저장하세요.</value></data>
   <data name="GeminiLiveDisconnectedTitle"><value>Gemini Live 세션 종료</value></data>
-  <data name="GeminiLiveDisconnectedMessage"><value>실시간 번역 세션이 종료되었습니다. 자막을 다시 시작하면 재연결합니다.</value></data>
+  <data name="GeminiLiveDisconnectedMessage"><value>실시간 번역 세션이 종료되었습니다. 자막을 다시 시작하면 재연결합니다.</value></data><data name="StatusGeminiLiveStreaming"><value>Gemini 4 Live Translate로 실시간 자막을 전송하는 중…</value></data>
 </root>

@@ -164,7 +164,7 @@ Offline processing extracts bounded chunks, applies a native amplitude gate when
 
 The subtitle encoding setting supports UTF-8 and installed Windows code pages. Editor changes are mirrored to mpv through a debounced temporary ASS overlay and are protected by save/discard prompts.
 
-Playback and batch subtitle generation always run the local Qwen3 ASR model followed by the configured text LLM, even when the live caption engine is set to Gemini 4 Live Translate. Gemini 4 Live Translate is used only for Windows captions and camera live captions.
+With the live caption engine set to Gemini 4 Live Translate, playback streams the selected audio track to a Live API session at the playback pace. Each translated segment is shown immediately like a Windows caption and is recorded into the subtitle document as it arrives, so the file can be saved after watching. With the local engine, or for batch subtitle generation, the local Qwen3 ASR model runs first and the configured text LLM translates the result.
 
 ## Camera and live captions
 
@@ -175,8 +175,9 @@ Open **Tools → Camera and live captions**:
 3. Configure Qwen first, then start live captions.
 
 The live caption engine setting also offers Gemini 4 Live Translate. That engine is used
-only for Windows captions and camera live captions; media playback and batch subtitles
-always keep using the local Qwen3 ASR model and the configured text LLM.
+for Windows captions, camera live captions, and video playback. During playback the audio
+is streamed at the playback pace and every translated segment is recorded as a cue, while
+batch subtitles keep using the local Qwen3 ASR model and the configured text LLM.
 
 Microphone audio is captured through WASAPI, resampled to 16 kHz mono PCM, and passed through bounded drop-oldest channels. Partial captions are visually dimmed; final captions are fully opaque. Windows loopback captions decode a rolling window every second, keep the recent ASR tail editable, and send only newly committed clause-sized deltas to the translation model. Streaming translation tokens are rendered immediately; an idle flush handles stable text that has not yet reached punctuation. Font, size, colors, position, and maximum lines are configurable under Capture defaults. Windows camera/microphone privacy settings must permit desktop access.
 

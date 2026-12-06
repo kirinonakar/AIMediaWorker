@@ -10,9 +10,9 @@ namespace AIMediaWorker.Asr;
 public static class SpeechRegionDetector
 {
     private const int WindowSamples = 1_600; // 100 ms at 16 kHz
-    private const double SpeechRms = 400;
-    private const long HangoverMicroseconds = 300_000;
-    private const long MinimumRegionMicroseconds = 200_000;
+    internal const double SpeechRms = 400;
+    internal const long HangoverMicroseconds = 300_000;
+    internal const long MinimumRegionMicroseconds = 200_000;
 
     public static IReadOnlyList<(long StartMicroseconds, long EndMicroseconds)> Detect(ReadOnlySpan<byte> pcm)
     {
@@ -46,7 +46,7 @@ public static class SpeechRegionDetector
         return regions;
     }
 
-    private static double ComputeRms(ReadOnlySpan<byte> window)
+    internal static double ComputeRms(ReadOnlySpan<byte> window)
     {
         double sum = 0;
         var samples = 0;
@@ -57,6 +57,67 @@ public static class SpeechRegionDetector
             samples++;
         }
         return samples == 0 ? 0 : Math.Sqrt(sum / samples);
+    }
+}
+
+/// <summary>
+/// Tracks speech-like regions incrementally while 16 kHz mono PCM16 audio is
+/// streamed in playback order, so live cues can fall back to detected speech
+/// when the Live API omits transcription offsets.
+/// </summary>
+public sealed class SpeechRegionTracker
+{
+    private const int SampleRate = 16_000;
+    private readonly List<(long Start, long End)> _regions = [];
+    private long _start = -1;
+    private long _end = -1;
+
+    /// <summary>Adds the next slice of audio and its offset from the stream start.</summary>
+    public void Add(ReadOnlySpan<byte> pcm, long offsetMicroseconds)
+    {
+        if (pcm.Length < sizeof(short)) return;
+        var duration = pcm.Length * 1_000_000L / (SampleRate * sizeof(short));
+        if (SpeechRegionDetector.ComputeRms(pcm) >= SpeechRegionDetector.SpeechRms)
+        {
+            if (_start < 0) _start = offsetMicroseconds;
+            _end = offsetMicroseconds + duration;
+            return;
+        }
+        // Keep the previous region open until the silence is long enough to
+        // separate utterances; otherwise a short pause splits a sentence.
+        if (_start >= 0 && offsetMicroseconds - _end >= SpeechRegionDetector.HangoverMicroseconds)
+            Close();
+    }
+
+    /// <summary>Regions overlapping the window, including the region still in progress.</summary>
+    public IReadOnlyList<(long Start, long End)> GetRegions(long startMicroseconds, long endMicroseconds)
+    {
+        var regions = new List<(long Start, long End)>(_regions.Count + 1);
+        foreach (var region in _regions)
+            if (region.End > startMicroseconds && region.Start < endMicroseconds) regions.Add(region);
+        if (_start >= 0 && _end > startMicroseconds && _start < endMicroseconds) regions.Add((_start, _end));
+        return regions;
+    }
+
+    /// <summary>Drops closed regions that ended before the given stream offset.</summary>
+    public void Trim(long beforeMicroseconds)
+    {
+        if (beforeMicroseconds <= 0) return;
+        _regions.RemoveAll(region => region.End <= beforeMicroseconds);
+    }
+
+    public void Reset()
+    {
+        _regions.Clear();
+        _start = -1;
+        _end = -1;
+    }
+
+    private void Close()
+    {
+        if (_end - _start >= SpeechRegionDetector.MinimumRegionMicroseconds) _regions.Add((_start, _end));
+        _start = -1;
+        _end = -1;
     }
 }
 

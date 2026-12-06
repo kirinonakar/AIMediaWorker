@@ -35,6 +35,7 @@ internal interface IAiWorkflowHost
     void ScheduleSubtitleOverlaySync(bool force = false);
     void ScheduleGeneratedSubtitleUiRefresh();
     void EnableGeneratedSubtitleOverlay();
+    void ShowLiveSubtitle(SubtitleCue? cue);
     void ExecuteSubtitleCommand(IUndoableSubtitleCommand command);
     void SetStatus(string message);
     void SetAiOperationRunning(bool running);
@@ -267,9 +268,12 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             _host.SetStatus(L("AutomaticSubtitlesOpenMedia"));
             return;
         }
-        // Playback and batch subtitles always use the local Qwen3 ASR model; Gemini 4 Live
-        // Translate is reserved for Windows captions and camera live captions.
-        if (generate && !File.Exists(AsrRuntimePaths.CrispAsrDllPath))
+        // Playback keeps the local Qwen3 ASR model unless the live caption engine is
+        // Gemini 4 Live Translate, which streams the playing audio instead of
+        // transcribing the whole file up front.
+        var liveTranslate = _host.Settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
+        var liveGeneration = generate && liveTranslate;
+        if (generate && !liveTranslate && !File.Exists(AsrRuntimePaths.CrispAsrDllPath))
         {
             _host.SetStatus(L("AsrInstallRequiredMessage"));
             return;
@@ -304,10 +308,21 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                         _host.CreateRemoteMediaHttpHandler());
                     source = temporaryInput;
                 }
-                _translationCompleted = await GenerateSubtitlesAsync(source, startMicroseconds, token, preserveExisting);
-                _subtitleGenerationCompleted = true;
+                if (liveTranslate)
+                {
+                    // Live captions arrive while the file plays, so generation only
+                    // completes once the stream reaches the end of the audio.
+                    _subtitleGenerationCompleted = await GenerateLiveSubtitlesAsync(
+                        source, startMicroseconds, token, preserveExisting);
+                    _translationCompleted = _subtitleGenerationCompleted;
+                }
+                else
+                {
+                    _translationCompleted = await GenerateSubtitlesAsync(source, startMicroseconds, token, preserveExisting);
+                    _subtitleGenerationCompleted = true;
+                }
             }
-            if (TranslateEnabled && !_translationCompleted)
+            if (!liveGeneration && TranslateEnabled && !_translationCompleted)
             {
                 translating = true;
                 _translationCompleted = await TranslateSubtitlesAsync(
@@ -468,6 +483,93 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 : F("StatusGeneratedSubtitles", track.Cues.Count));
         }, document, token);
         return !translateGeneratedCues || track.Cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+    }
+
+    /// <summary>
+    /// Streams the playing audio through Gemini 4 Live Translate and records each
+    /// translated segment as a cue as soon as it arrives. Unlike the local ASR
+    /// pipeline the work follows the playback clock, so captions appear live and
+    /// the document grows while the file plays.
+    /// </summary>
+    private async Task<bool> GenerateLiveSubtitlesAsync(string source, long startMicroseconds,
+        CancellationToken token, bool preserveExisting)
+    {
+        // Live captions run only when a Google API key and FFmpeg are available;
+        // neither the local Qwen3 model nor a text LLM is needed.
+        var apiKey = new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret;
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            _host.SetStatus(L("GeminiLiveApiKeyMissingMessage"));
+            return false;
+        }
+        // FFmpeg decodes the selected track for the Live session. An ASR install
+        // skips the local copy when FFmpeg is already on PATH, so fall back to PATH
+        // like the local ASR pipeline instead of asking for an ASR install.
+        var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(_host.Settings.Asr.CrispAsrRuntimeDirectory) ?? "ffmpeg";
+
+        var selectedAudio = _playback.GetSelectedAudioTrack();
+        var audioTracks = selectedAudio is null ? Array.Empty<MediaTrack>() : new[] { selectedAudio };
+        var audio = AsrAudioTrackSelection.Resolve(source, audioTracks);
+        var document = preserveExisting ? _host.Document : new SubtitleDocument();
+        var track = document.EnsureTrack("srt");
+        if (string.IsNullOrWhiteSpace(track.Name) || string.Equals(track.Name, "Default", StringComparison.Ordinal))
+            track.Name = "Gemini 4 Live Translate";
+        if (!preserveExisting) _host.BindDocument(document);
+        else if (!ReferenceEquals(_host.Document, document)) return false;
+
+        var displayMode = preserveExisting && _host.CurrentSubtitleDisplayMode is { } existingDisplayMode
+            ? existingDisplayMode
+            : TranslateEnabled ? SubtitleDisplayMode.Translation : SubtitleDisplayMode.Original;
+        _host.SetSubtitleDisplayMode(displayMode, refreshOverlay: false);
+        _host.ShowSubtitlePanel();
+        _host.EnableGeneratedSubtitleOverlay();
+
+        var model = string.IsNullOrWhiteSpace(_host.Settings.Llm.GeminiLiveModel)
+            ? GeminiLiveTranslateClient.DefaultModel
+            : _host.Settings.Llm.GeminiLiveModel.Trim();
+        var targetLanguage = LiveTranslateLanguages.Resolve(_host.Settings.Llm.TranslationLanguage);
+        var sourceLanguage = string.Equals(_host.Settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : LiveTranslateLanguages.TryResolve(_host.Settings.Asr.Language, out var languageCode) ? languageCode : null;
+        var liveStart = Math.Max(startMicroseconds, _host.CurrentPlaybackPositionMicroseconds);
+        var options = new GeminiLivePlaybackOptions(
+            ffmpeg, audio.Input, audio.StreamIndex, liveStart, apiKey, model, targetLanguage, sourceLanguage,
+            () => _host.CurrentPlaybackPositionMicroseconds,
+            () => _playback.State,
+            message => _ = AppLog.WriteAsync("info", "captions", "GEMINI_LIVE_PLAYBACK", message));
+
+        _host.SetStatus(L("StatusGeminiLiveStreaming"));
+        var controller = new GeminiLivePlaybackCaptionController();
+        try
+        {
+            await foreach (var update in controller.RunAsync(options, token).ConfigureAwait(false))
+            {
+                var liveUpdate = update;
+                await DispatchSubtitleUiAsync(() =>
+                {
+                    // Interim hypotheses replace each other like Windows captions;
+                    // only the finalized segment is recorded in the document.
+                    _host.ShowLiveSubtitle(liveUpdate.Cue);
+                    if (!liveUpdate.IsFinal || IsAlreadyGeneratedCue(track, liveUpdate.Cue)) return;
+                    InsertLiveCue(track, liveUpdate.Cue);
+                    document.MarkDirty();
+                    _host.ScheduleGeneratedSubtitleUiRefresh();
+                }, document, token).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            await DispatchSubtitleUiAsync(() =>
+            {
+                _host.ShowLiveSubtitle(null);
+                if (track.Cues.Count > 0) _host.SetStatus(F("StatusGeneratedSubtitles", track.Cues.Count));
+                _host.DrawTimeline();
+                _host.ScheduleSubtitleOverlaySync(force: true);
+            }, document, CancellationToken.None).ConfigureAwait(false);
+        }
+        await AppLog.WriteAsync("info", "captions", "GEMINI_LIVE_PLAYBACK_STOPPED",
+            $"Live subtitles stopped at {_host.CurrentPlaybackPositionMicroseconds} microseconds with {track.Cues.Count} cues.");
+        return controller.ReachedEnd;
     }
 
     private async Task<int> TranslateGeneratedCuesRealtimeAsync(
@@ -787,15 +889,33 @@ internal sealed class AiWorkflowController : IAsyncDisposable
 
     private static bool IsAlreadyGeneratedCue(SubtitleTrack track, AsrSegment segment)
     {
-        var start = Math.Max(0, segment.StartMicroseconds);
-        var end = Math.Max(start + 1, segment.EndMicroseconds);
+        return IsAlreadyGeneratedCue(track, segment.StartMicroseconds, segment.EndMicroseconds, segment.Text);
+    }
+
+    private static bool IsAlreadyGeneratedCue(SubtitleTrack track, SubtitleCue cue) =>
+        IsAlreadyGeneratedCue(track, cue.StartMicroseconds, cue.EndMicroseconds, cue.Text);
+
+    private static void InsertLiveCue(SubtitleTrack track, SubtitleCue cue)
+    {
+        // Live cues arrive in order while playing forward; a restart after a rewind
+        // can add slightly earlier cues, so keep the list sorted for cue lookup.
+        var index = track.Cues.Count;
+        while (index > 0 && track.Cues[index - 1].StartMicroseconds > cue.StartMicroseconds) index--;
+        track.Cues.Insert(index, cue);
+    }
+
+    private static bool IsAlreadyGeneratedCue(SubtitleTrack track, long startMicroseconds,
+        long endMicroseconds, string text)
+    {
+        var start = Math.Max(0, startMicroseconds);
+        var end = Math.Max(start + 1, endMicroseconds);
         var duration = end - start;
-        var text = segment.Text.Trim();
+        var normalized = text.Trim();
         foreach (var existing in track.Cues)
         {
             var overlap = Math.Min(end, existing.EndMicroseconds) - Math.Max(start, existing.StartMicroseconds);
             if (overlap <= 0) continue;
-            if (string.Equals(existing.Text.Trim(), text, StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(existing.Text.Trim(), normalized, StringComparison.OrdinalIgnoreCase)) return true;
             var existingDuration = Math.Max(1, existing.EndMicroseconds - existing.StartMicroseconds);
             if (overlap >= Math.Max(1, Math.Min(duration, existingDuration) / 2) &&
                 overlap >= Math.Max(1, duration / 3)) return true;

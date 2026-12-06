@@ -69,6 +69,18 @@ public sealed class GeminiLiveCueAssembler(string? sourceLanguageCode = null, st
     public bool HasSource => _source.Count > 0 || _interim is not null;
 
     /// <summary>
+    /// Buffered live text without consuming it, so the UI can show a hypothesis
+    /// immediately and replace it when the Live API revises the segment.
+    /// </summary>
+    public (string Source, string Translation) PeekLiveText()
+    {
+        var source = JoinTranscription(_interim is { } interim ? _source.Append(interim) : _source,
+            sourceLanguageCode, translated: false);
+        var translation = JoinTranscription(_translation, targetLanguageCode, translated: true);
+        return (source, translation);
+    }
+
+    /// <summary>
     /// True when the buffered translation has reached a sentence boundary or a
     /// usable length. Live translation streams continuously, so this lets the
     /// caller publish a cue without waiting for turnComplete.
@@ -82,6 +94,13 @@ public sealed class GeminiLiveCueAssembler(string? sourceLanguageCode = null, st
         return text[^1] is '。' or '．' or '.' or '！' or '!' or '？' or '?' or '…';
     }
 
+    /// <summary>
+    /// True when a live turn is ready to publish, including a turn the translate
+    /// model finished without producing text, so streamed speech is not dropped.
+    /// </summary>
+    public bool ShouldPublishLiveTurn() =>
+        HasSource && (_translation.Count > 0 ? ShouldFlush() : _translationFinished);
+
     /// <summary>Buffers one cue so late speech boundaries can still be used for its timing.</summary>
     public void CompleteTurn()
     {
@@ -90,16 +109,8 @@ public sealed class GeminiLiveCueAssembler(string? sourceLanguageCode = null, st
         IncludeSourceOffsets(_interimStart, _interimEnd);
         var start = _sourceStart;
         var end = _sourceEnd;
-        _source.Clear();
-        _interim = null;
-        _interimStart = null;
-        _interimEnd = null;
-        _sourceStart = null;
-        _sourceEnd = null;
-
         var translation = JoinTranscription(_translation, targetLanguageCode, translated: true);
-        _translation.Clear();
-        _translationFinished = false;
+        ResetTurn();
         var hasOriginal = source.Length > 0;
         if (source.Length == 0)
         {
@@ -119,6 +130,88 @@ public sealed class GeminiLiveCueAssembler(string? sourceLanguageCode = null, st
         if (hasOriginal) _sourceCueIndices.Add(_completed.Count);
         _completed.Add((cue, start, end, false));
     }
+
+    /// <summary>
+    /// Publishes the buffered turn as one live cue while a file is playing.
+    /// Timing prefers the offsets reported with the transcriptions, then Live API
+    /// voice activity, then the detected speech regions, and is clamped to the
+    /// passed window so recorded cues stay ordered and non-overlapping. Times are
+    /// relative to the Live session; the caller adds the session origin.
+    /// </summary>
+    public SubtitleCue? CompleteLiveTurn(long windowStartMicroseconds, long windowEndMicroseconds,
+        IReadOnlyList<(long Start, long End)> speechRegions)
+    {
+        var source = JoinTranscription(_interim is { } interim ? _source.Append(interim) : _source, sourceLanguageCode,
+            translated: false);
+        IncludeSourceOffsets(_interimStart, _interimEnd);
+        var reportedStart = _sourceStart;
+        var reportedEnd = _sourceEnd;
+        var translation = JoinTranscription(_translation, targetLanguageCode, translated: true);
+        var voiceStart = _voiceRegions.Count > 0 ? _voiceRegions[0].Start : (long?)null;
+        var voiceEnd = _voiceRegions.Count > 0 ? _voiceRegions[^1].End : (long?)null;
+        ResetTurn();
+        _voiceRegions.Clear();
+        _activityStart = null;
+        if (source.Length == 0)
+        {
+            if (translation.Length == 0) return null;
+            source = translation;
+            translation = string.Empty;
+        }
+
+        var windowStart = Math.Max(0, windowStartMicroseconds);
+        var windowEnd = Math.Max(windowStart + 1, windowEndMicroseconds);
+        var start = reportedStart is { } reported && reported >= windowStart && reported < windowEnd
+            ? reported
+            : voiceStart is { } voice && voice >= windowStart && voice < windowEnd ? voice : (long?)null;
+        if (start is null)
+        {
+            foreach (var (regionStart, regionEnd) in speechRegions)
+            {
+                if (regionEnd <= windowStart) continue;
+                start = Math.Max(regionStart, windowStart);
+                break;
+            }
+        }
+        start = Math.Clamp(start ?? windowStart, windowStart, windowEnd - 1);
+
+        var end = reportedEnd is { } reportedEndCandidate && reportedEndCandidate > start && reportedEndCandidate <= windowEnd
+            ? reportedEndCandidate
+            : voiceEnd is { } voiceEndCandidate && voiceEndCandidate > start && voiceEndCandidate <= windowEnd
+                ? voiceEndCandidate
+                : (long?)null;
+        if (end is null)
+        {
+            foreach (var (_, regionEnd) in speechRegions)
+                if (regionEnd > start) end = regionEnd;
+        }
+        end = Math.Clamp(end ?? start.Value + EstimateDuration(source), start.Value + 1,
+            Math.Max(windowEnd, start.Value + 1));
+
+        return new SubtitleCue
+        {
+            StartMicroseconds = start.Value,
+            EndMicroseconds = end.Value,
+            Text = source,
+            TranslatedText = translation.Length > 0 ? translation : null,
+            Source = SubtitleCueSource.AutomaticSpeechRecognition
+        };
+    }
+
+    private void ResetTurn()
+    {
+        _source.Clear();
+        _interim = null;
+        _interimStart = null;
+        _interimEnd = null;
+        _sourceStart = null;
+        _sourceEnd = null;
+        _translation.Clear();
+        _translationFinished = false;
+    }
+
+    private static long EstimateDuration(string text) =>
+        Math.Clamp(text.Length * 150_000L, 900_000L, 6_000_000L);
 
     public IReadOnlyList<SubtitleCue> FinishChunk(
         long durationMicroseconds, IReadOnlyList<(long Start, long End)> speechRegions,
