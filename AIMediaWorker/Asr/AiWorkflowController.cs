@@ -532,11 +532,18 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             ? null
             : LiveTranslateLanguages.TryResolve(_host.Settings.Asr.Language, out var languageCode) ? languageCode : null;
         var liveStart = Math.Max(startMicroseconds, _host.CurrentPlaybackPositionMicroseconds);
+        // Translation-only display has no interim source text to show, so stream
+        // further ahead of playback; the translation is then usually ready when the
+        // dialogue is actually heard instead of seconds behind it.
+        var lead = displayMode == SubtitleDisplayMode.Translation
+            ? 2_000_000L
+            : GeminiLivePlaybackCaptionController.DefaultLeadMicroseconds;
         var options = new GeminiLivePlaybackOptions(
             ffmpeg, audio.Input, audio.StreamIndex, liveStart, apiKey, model, targetLanguage, sourceLanguage,
             () => _host.CurrentPlaybackPositionMicroseconds,
             () => _playback.State,
-            message => _ = AppLog.WriteAsync("info", "captions", "GEMINI_LIVE_PLAYBACK", message));
+            message => _ = AppLog.WriteAsync("info", "captions", "GEMINI_LIVE_PLAYBACK", message),
+            lead);
 
         _host.SetStatus(L("StatusGeminiLiveStreaming"));
         var controller = new GeminiLivePlaybackCaptionController();
@@ -549,12 +556,15 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 {
                     // Interim hypotheses replace each other like Windows captions;
                     // only the finalized segment is recorded in the document.
-                    _host.ShowLiveSubtitle(liveUpdate.Cue);
+                    // Translation-only display keeps the previous caption until the
+                    // translation arrives instead of flashing the source text.
+                    if (liveUpdate.IsFinal || ShouldShowLiveCaption(liveUpdate.Cue))
+                        _host.ShowLiveSubtitle(liveUpdate.Cue);
                     if (!liveUpdate.IsFinal || IsAlreadyGeneratedCue(track, liveUpdate.Cue)) return;
                     InsertLiveCue(track, liveUpdate.Cue);
                     document.MarkDirty();
                     _host.ScheduleGeneratedSubtitleUiRefresh();
-                }, document, token).ConfigureAwait(false);
+                }, document, token, DispatcherQueuePriority.Normal).ConfigureAwait(false);
             }
         }
         finally
@@ -726,10 +736,11 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         }
     }
 
-    private Task DispatchSubtitleUiAsync(Action action, SubtitleDocument targetDocument, CancellationToken cancellationToken)
+    private Task DispatchSubtitleUiAsync(Action action, SubtitleDocument targetDocument, CancellationToken cancellationToken,
+        DispatcherQueuePriority priority = DispatcherQueuePriority.Low)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!_host.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+        if (!_host.DispatcherQueue.TryEnqueue(priority, () =>
         {
             try
             {
@@ -894,6 +905,14 @@ internal sealed class AiWorkflowController : IAsyncDisposable
 
     private static bool IsAlreadyGeneratedCue(SubtitleTrack track, SubtitleCue cue) =>
         IsAlreadyGeneratedCue(track, cue.StartMicroseconds, cue.EndMicroseconds, cue.Text);
+
+    /// <summary>
+    /// Interim text is only shown once it carries the translation when the viewer
+    /// selected translation-only display, so untranslated source never appears.
+    /// </summary>
+    private bool ShouldShowLiveCaption(SubtitleCue cue) =>
+        _host.CurrentSubtitleDisplayMode != SubtitleDisplayMode.Translation ||
+        !string.IsNullOrWhiteSpace(cue.TranslatedText);
 
     private static void InsertLiveCue(SubtitleTrack track, SubtitleCue cue)
     {

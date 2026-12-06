@@ -57,6 +57,12 @@ internal sealed class SubtitleOverlayController : IDisposable
 
     public bool IsGeneratedOverlayActive { get; private set; }
 
+    /// <summary>
+    /// Receives the same generated caption text for playback surfaces that cannot
+    /// show mpv's OSD, such as the audio-only artwork view.
+    /// </summary>
+    public Action<string?>? AlternateCaptionPresenter { get; set; }
+
     public void ResetForDocument()
     {
         ClearGeneratedOsd(force: true);
@@ -173,6 +179,7 @@ internal sealed class SubtitleOverlayController : IDisposable
         _generatedOsdCueId = cue.Id;
         _generatedOsdText = text;
         _generatedOsdConfigured = true;
+        AlternateCaptionPresenter?.Invoke(text);
         TryPlayback(() => _playback.ShowSubtitleOsdText(text));
     }
 
@@ -183,7 +190,9 @@ internal sealed class SubtitleOverlayController : IDisposable
         _generatedOsdConfigured = false;
         _generatedOsdCueId = null;
         _generatedOsdText = null;
-        if (shouldClear && _playback.IsAvailable) TryPlayback(_playback.ClearSubtitleOsdText);
+        if (!shouldClear) return;
+        AlternateCaptionPresenter?.Invoke(null);
+        if (_playback.IsAvailable) TryPlayback(_playback.ClearSubtitleOsdText);
     }
 
     public void CancelPendingSync()

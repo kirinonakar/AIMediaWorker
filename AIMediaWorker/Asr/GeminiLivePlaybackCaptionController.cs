@@ -19,7 +19,8 @@ internal sealed record GeminiLivePlaybackOptions(
     string? SourceLanguageCode,
     Func<long> PlaybackPositionMicroseconds,
     Func<PlaybackState> PlaybackState,
-    Action<string>? Diagnostic = null);
+    Action<string>? Diagnostic = null,
+    long LeadMicroseconds = GeminiLivePlaybackCaptionController.DefaultLeadMicroseconds);
 
 /// <summary>
 /// One caption update from the live stream. Interim updates replace each other on
@@ -42,7 +43,7 @@ internal sealed class GeminiLivePlaybackCaptionController
     internal const int BytesPerSecond = SampleRate * sizeof(short);
     internal const int MessageBytes = BytesPerSecond / 10;   // 100 ms of audio per message
     internal const int ReadSamples = SampleRate / 5;         // 200 ms per FFmpeg read
-    internal const long LeadMicroseconds = 600_000;
+    internal const long DefaultLeadMicroseconds = 600_000;
     internal const long BackfillMicroseconds = 3_000_000;
     private const long BackwardDriftMicroseconds = 5_000_000;
     private const long ForwardDriftMicroseconds = 120_000_000;
@@ -223,7 +224,7 @@ internal sealed class GeminiLivePlaybackCaptionController
                 {
                     var count = Math.Min(buffer.Count, MessageBytes);
                     var audioEnd = streamPosition + BytesToMicroseconds(count);
-                    if (eof || audioEnd <= position + LeadMicroseconds)
+                    if (eof || audioEnd <= position + _options.LeadMicroseconds)
                     {
                         var chunk = buffer.GetRange(0, count).ToArray();
                         buffer.RemoveRange(0, count);

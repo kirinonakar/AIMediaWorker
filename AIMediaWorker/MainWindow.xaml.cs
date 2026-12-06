@@ -36,6 +36,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
     private AppSettings _settings = new();
     private readonly AiWorkflowController _aiWorkflow;
     private int _generatedSubtitleUiRefreshQueued;
+    private string? _audioCaptionText;
     private MediaSessionController _mediaSession = null!;
     private bool _allowClose;
     private bool _closeInProgress;
@@ -123,6 +124,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
             SubtitleTrackCombo,
             force => ScheduleSubtitleOverlaySync(force),
             TryPlayback);
+        _subtitleOverlay.AlternateCaptionPresenter = UpdateAudioCaption;
         _aiWorkflow = new AiWorkflowController(
             this,
             _playback,
@@ -140,6 +142,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         // The custom title bar is part of this visual tree and must follow the setting
         // on the first launch, not only after the Preferences window is saved.
         UiFontService.Apply(_settings.General.UiFontFamily, RootGrid);
+        ApplyAudioCaptionStyle(_settings);
         _playback.FirstFrameReady += OnFirstFrameReady;
         _videoHost = new NativeVideoHost(this, VideoPlaceholder);
         _videoHost.FilesDropped += OnNativeVideoFilesDropped;
@@ -722,6 +725,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
     {
         _subtitleEditor.UpdatePlaybackPosition(positionMicroseconds);
         RefreshGeneratedSubtitleOsd(positionMicroseconds);
+        RefreshAudioCaption(positionMicroseconds);
     }
 
     private void HandlePlaybackTracksChanged()
@@ -857,6 +861,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         _mediaNavigation.ApplySettings();
         LocalizationService.Apply(settings.General.Language);
         UiFontService.Apply(settings.General.UiFontFamily, RootGrid);
+        ApplyAudioCaptionStyle(settings);
         _playbackController.ApplyToolbarSize();
         _chrome.ApplyTheme(settings.General.Theme);
         _rightPanel.RefreshLabels();
@@ -950,6 +955,56 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
 
     private void ClearGeneratedSubtitleOsd(bool force = false)
         => _subtitleOverlay.ClearGeneratedOsd(force);
+
+    private void UpdateAudioCaption(string? text)
+    {
+        var normalized = string.IsNullOrWhiteSpace(text)
+            ? null
+            : text.Replace("\r\n", "\n").Replace('\r', '\n').Trim();
+        if (string.Equals(_audioCaptionText, normalized, StringComparison.Ordinal)) return;
+        _audioCaptionText = normalized;
+        AudioCaptionText.Text = normalized ?? string.Empty;
+        AudioCaptionPanel.Visibility = normalized is null ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void RefreshAudioCaption(long positionMicroseconds)
+    {
+        // Generated captions are mirrored by the overlay's alternate presenter.
+        // Documents rendered into mpv's ASS track are invisible while the audio
+        // artwork surface replaces the video window, so show them here as well.
+        if (_subtitleOverlay.IsGeneratedOverlayActive) return;
+        if (!_settings.Playback.ShowSubtitles || _subtitleTracks.DisplayMode is not { } displayMode)
+        {
+            UpdateAudioCaption(null);
+            return;
+        }
+        UpdateAudioCaption(_subtitleSession.Document.FindActiveCue(positionMicroseconds)?.GetDisplayText(displayMode));
+    }
+
+    private void ApplyAudioCaptionStyle(AppSettings settings)
+    {
+        AudioCaptionText.FontFamily = new FontFamily(settings.Subtitle.FontFamily);
+        AudioCaptionText.FontSize = Math.Clamp(settings.Subtitle.FontSize, 12, 96);
+        AudioCaptionText.Foreground = new SolidColorBrush(ParseCaptionColor(settings.Subtitle.Color,
+            Windows.UI.Color.FromArgb(255, 255, 255, 255)));
+        AudioCaptionPanel.Background = new SolidColorBrush(ParseCaptionColor(settings.Subtitle.Background,
+            Windows.UI.Color.FromArgb(128, 0, 0, 0)));
+        AudioCaptionPanel.Margin = new Thickness(32, 24, 32, Math.Clamp(settings.Subtitle.BottomMargin, 8, 240));
+    }
+
+    private static Windows.UI.Color ParseCaptionColor(string? value, Windows.UI.Color fallback)
+    {
+        var text = value?.Trim().TrimStart('#');
+        if (string.IsNullOrEmpty(text) ||
+            !uint.TryParse(text, System.Globalization.NumberStyles.HexNumber,
+                System.Globalization.CultureInfo.InvariantCulture, out var packed)) return fallback;
+        return text.Length switch
+        {
+            8 => Windows.UI.Color.FromArgb((byte)(packed >> 24), (byte)(packed >> 16), (byte)(packed >> 8), (byte)packed),
+            6 => Windows.UI.Color.FromArgb(255, (byte)(packed >> 16), (byte)(packed >> 8), (byte)packed),
+            _ => fallback
+        };
+    }
 
     private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
