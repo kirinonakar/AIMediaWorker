@@ -181,6 +181,65 @@ batch subtitles keep using the local Qwen3 ASR model and the configured text LLM
 
 Microphone audio is captured through WASAPI, resampled to 16 kHz mono PCM, and passed through bounded drop-oldest channels. Partial captions are visually dimmed; final captions are fully opaque. Windows loopback captions decode a rolling window every second, keep the recent ASR tail editable, and send only newly committed clause-sized deltas to the translation model. Streaming translation tokens are rendered immediately; an idle flush handles stable text that has not yet reached punctuation. Font, size, colors, position, and maximum lines are configurable under Capture defaults. Windows camera/microphone privacy settings must permit desktop access.
 
+## Gemini 4 Live Translate
+
+Gemini 4 Live Translate is the optional cloud live caption engine. A single
+Gemini Live API session recognizes the speech and produces the translation, so
+this engine needs neither the local Qwen3 ASR model nor a separate text LLM
+translation step.
+
+Select it in **Settings → AI → Live caption engine**, set the **Gemini Live
+model** (default `gemini-4-live-translate`), and store a **Google** provider API
+key in the same section. The key is read from Windows Credential Manager. FFmpeg
+is required to decode audio: a copy under `asr-worker\ffmpeg` is used when
+present, otherwise an FFmpeg installation on `PATH` is used.
+
+### Video playback
+
+During playback the selected audio track is decoded to 16 kHz mono PCM16 and
+streamed to the session in 100 ms messages paced to the playback clock, so the
+model hears the same audio the viewer hears and every translated segment is
+pushed to the overlay as soon as it arrives.
+
+- Interim hypotheses are shown immediately and replaced when the Live API
+  revises them, the same way Windows captions behave. Only finalized segments
+  are recorded as cues.
+- **Translation** display keeps the previous caption until the translation
+  arrives, so untranslated source text never flashes at the start of a line.
+  **Original** and **Original + translation** display show the recognized text
+  immediately.
+- Recorded cues use the offsets reported by the Live API, with locally detected
+  speech regions as a fallback. Cues are kept in time order and de-duplicated,
+  so watching a section again does not duplicate the timeline. Save them with
+  the normal SRT/VTT/ASS commands.
+- Skipping forward or back restarts the stream at the new position, stopping
+  playback keeps the session ready for the next play, and a dropped session
+  reconnects automatically before continuing from the current position.
+- Translation-only display streams audio slightly further ahead of playback so
+  translations are ready when the dialogue is heard. This lead is tuned in
+  `GeminiLivePlaybackCaptionController`.
+- Audio-only files show the same captions on the album art surface, because
+  mpv's OSD is bound to the hidden video window. Caption font, size, colors, and
+  bottom margin follow the subtitle settings.
+
+### Windows and camera captions
+
+The engine is also used by **Tools → Windows captions** (system loopback audio)
+and **Tools → Camera and live captions**. Interim recognition text is dimmed,
+final text is fully opaque, and the translation toggle streams translated
+sentences as they are produced. Because the Live session does the translation,
+no text LLM model needs to be configured for these captions.
+
+### Limitations
+
+- Live translation runs on Google's servers, so live captions need a working
+  network connection. Offline playback uses the local ASR engine instead.
+- Translations can trail the speech by the model's response time. Interim
+  display and the playback lead keep captions close to real time, but exact
+  timing depends on the session.
+- Batch subtitle generation always uses the local Qwen3 ASR model followed by
+  the configured text LLM, regardless of the live caption engine setting.
+
 ## Screen capture and recording
 
 Open **Tools → Capture & record**, then choose **Capture** or **Record** and a
