@@ -60,6 +60,61 @@ public sealed class AsrTests
     }
 
     [Fact]
+    public void LiveCaptionStabilizerFlushCommitsTailWithoutClosingStream()
+    {
+        var stabilizer = new LiveCaptionStabilizer(2_000_000);
+        stabilizer.UpdateState(LiveEvent("partial",
+            Word("I", 500_000), Word("think", 1_500_000), Word("this", 2_500_000), Word("works", 3_500_000)));
+
+        var flush = stabilizer.Flush();
+
+        Assert.False(flush.IsFinal);
+        Assert.Equal("I think this works", flush.DisplayText);
+        Assert.Equal("this works", flush.CommittedDelta);
+        Assert.Empty(flush.UnstableText);
+
+        var next = stabilizer.UpdateState(LiveEvent("partial",
+            Word("I", 500_000), Word("think", 1_500_000), Word("this", 2_500_000), Word("works", 3_500_000),
+            Word("very", 6_000_000), Word("well.", 7_000_000), Word("and", 8_000_000), Word("done.", 9_000_000)));
+
+        Assert.Equal("very well.", next.CommittedDelta);
+        Assert.Equal("and done.", next.UnstableText);
+        Assert.Equal(1, CountOccurrences(next.DisplayText, "this works"));
+    }
+
+    [Fact]
+    public void LiveCaptionStabilizerFlushKeepsTextWindowsAppendOnly()
+    {
+        var stabilizer = new LiveCaptionStabilizer();
+        stabilizer.Update(new AsrEvent { Event = "partial", Text = "hello world" });
+
+        var first = stabilizer.Flush();
+        var display = stabilizer.Update(new AsrEvent { Event = "partial", Text = "hello world again" });
+        var second = stabilizer.Flush();
+
+        Assert.Equal("hello world", first.CommittedDelta);
+        Assert.Equal("hello world again", display);
+        Assert.Equal("again", second.CommittedDelta);
+    }
+
+    [Fact]
+    public void SpeechDetectorRejectsDigitalSilenceAndAcceptsPcmSpeech()
+    {
+        Assert.False(AsrSpeechDetector.HasSpeech(new float[1_600]));
+        Assert.False(AsrSpeechDetector.HasSpeech(new byte[3_200]));
+
+        var samples = new float[1_600];
+        samples[800] = 0.05f;
+        Assert.True(AsrSpeechDetector.HasSpeech(samples));
+
+        var pcm16 = new byte[3_200];
+        var value = (short)(0.05f * short.MaxValue);
+        pcm16[1_600] = (byte)value;
+        pcm16[1_601] = (byte)(value >> 8);
+        Assert.True(AsrSpeechDetector.HasSpeech(pcm16));
+    }
+
+    [Fact]
     public void LiveCaptionStabilizerUsesFuzzyOverlapWhenTimestampsAreUnavailable()
     {
         var stabilizer = new LiveCaptionStabilizer();

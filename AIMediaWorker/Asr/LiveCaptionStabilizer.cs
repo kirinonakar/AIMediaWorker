@@ -25,6 +25,8 @@ public sealed class LiveCaptionStabilizer
     private readonly long _holdbackMicroseconds;
     private readonly List<string> _confirmed = [];
     private long _confirmedUntilMicroseconds = -1;
+    private long _newestEndMicroseconds = -1;
+    private string _newestTimedText = string.Empty;
     private string _lastConfirmedTimedText = string.Empty;
     private string _previousWindowText = string.Empty;
 
@@ -55,7 +57,13 @@ public sealed class LiveCaptionStabilizer
 
         if (units.Count > 0)
         {
-            var newestEnd = units.Max(unit => unit.EndMicroseconds);
+            var newestUnit = units.MaxBy(unit => unit.EndMicroseconds)!;
+            var newestEnd = newestUnit.EndMicroseconds;
+            if (newestEnd >= _newestEndMicroseconds)
+            {
+                _newestEndMicroseconds = newestEnd;
+                _newestTimedText = Normalize(newestUnit.Text);
+            }
             var cutoff = isFinal ? long.MaxValue : Math.Max(0, newestEnd - _holdbackMicroseconds);
             foreach (var unit in units)
             {
@@ -93,10 +101,35 @@ public sealed class LiveCaptionStabilizer
         return new LiveCaptionUpdate(DisplayText, confirmed, delta, ProvisionalText, isFinal);
     }
 
+    /// <summary>
+    /// Commits the provisional tail without ending the stream. Live translation
+    /// uses this after a pause so the last sentence is translated while the
+    /// recognizer is still running; only the stream's final event closes the
+    /// translation channel.
+    /// </summary>
+    public LiveCaptionUpdate Flush()
+    {
+        var previouslyConfirmed = ConfirmedText;
+        if (ProvisionalText.Length > 0) AppendConfirmed(ProvisionalText);
+        ProvisionalText = string.Empty;
+        _previousWindowText = string.Empty;
+        if (_newestEndMicroseconds >= 0)
+        {
+            _confirmedUntilMicroseconds = Math.Max(_confirmedUntilMicroseconds, _newestEndMicroseconds);
+            if (_newestTimedText.Length > 0) _lastConfirmedTimedText = _newestTimedText;
+        }
+
+        var confirmed = ConfirmedText;
+        return new LiveCaptionUpdate(confirmed, confirmed,
+            GetAppendedText(previouslyConfirmed, confirmed), string.Empty, IsFinal: false);
+    }
+
     public void Reset()
     {
         _confirmed.Clear();
         _confirmedUntilMicroseconds = -1;
+        _newestEndMicroseconds = -1;
+        _newestTimedText = string.Empty;
         _lastConfirmedTimedText = string.Empty;
         _previousWindowText = string.Empty;
         ProvisionalText = string.Empty;

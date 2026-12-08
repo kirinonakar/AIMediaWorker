@@ -223,11 +223,12 @@ public sealed class AsrWorkerClient : IAsrEngine
             var segmenter = new AsrSubtitleStreamSegmenter(segmentation);
             long processedSamples = 0;
             var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(_runtimeDirectory) ?? "ffmpeg";
-            await foreach (var chunk in AsrAudioDecoder.DecodeAsync(ffmpeg, input, startMicroseconds,
-                chunkSamples, audioStreamIndex, token).ConfigureAwait(false))
+            var decoded = AsrAudioDecoder.DecodeAsync(ffmpeg, input, startMicroseconds,
+                chunkSamples, audioStreamIndex, token);
+            await foreach (var chunk in ReadFileChunksAsync(decoded, chunkSamples, token).ConfigureAwait(false))
             {
                 token.ThrowIfCancellationRequested();
-                var segments = !useVad || HasSpeech(chunk)
+                var segments = !useVad || AsrSpeechDetector.HasSpeech(chunk)
                     ? await TranscribeChunkAsync(chunk, processedSamples, startMicroseconds, language, token).ConfigureAwait(false)
                     : [];
                 foreach (var segment in segmenter.Append(segments))
@@ -293,10 +294,16 @@ public sealed class AsrWorkerClient : IAsrEngine
         try
         {
             stream.Append(pcm16.Span);
-            if (stream.SampleCount - stream.LastDecodedSampleCount >= LiveDecodeIntervalSamples)
+            if (AsrSpeechDetector.HasSpeech(pcm16.Span)) stream.PendingSpeech = true;
+            // Do not advance LastDecodedSampleCount for silent audio. The next
+            // speech then decodes immediately instead of waiting for another
+            // full interval, while sustained silence stops consuming inference.
+            if (stream.PendingSpeech &&
+                stream.SampleCount - stream.LastDecodedSampleCount >= LiveDecodeIntervalSamples)
             {
                 snapshot = stream.Samples.ToArray();
                 stream.LastDecodedSampleCount = stream.SampleCount;
+                stream.PendingSpeech = false;
             }
         }
         finally
@@ -531,25 +538,58 @@ public sealed class AsrWorkerClient : IAsrEngine
         }
     }
 
-    private static bool HasSpeech(ReadOnlySpan<float> samples)
-    {
-        if (samples.Length == 0) return false;
-        double sum = 0;
-        var peak = 0f;
-        foreach (var sample in samples)
-        {
-            var absolute = Math.Abs(sample);
-            peak = Math.Max(peak, absolute);
-            sum += sample * sample;
-        }
-        var rms = Math.Sqrt(sum / samples.Length);
-        return peak >= 0.01f || rms >= 0.004;
-    }
-
     private static string? NormalizeLanguage(string? language) =>
         string.IsNullOrWhiteSpace(language) || string.Equals(language, "auto", StringComparison.OrdinalIgnoreCase) ? null : language.Trim();
 
     private static long SamplesToMicroseconds(long samples) => samples * 1_000_000 / SampleRate;
+
+    private const int FileChunkSilenceWindowSamples = SampleRate / 10;
+    private const int FileChunkSilenceSearchSamples = SampleRate * 2;
+    private const double FileChunkSilenceRms = 0.004;
+
+    /// <summary>
+    /// Collects decoded audio into fixed-size file chunks, but prefers a quiet
+    /// 100 ms window near the limit so a word is not cut at the 30 s boundary.
+    /// </summary>
+    private static async IAsyncEnumerable<float[]> ReadFileChunksAsync(
+        IAsyncEnumerable<float[]> decoded, int chunkSamples,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var pending = new List<float>(chunkSamples * 2);
+        await foreach (var chunk in decoded.ConfigureAwait(false))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            pending.AddRange(chunk);
+            while (pending.Count >= chunkSamples)
+            {
+                var split = FindFileChunkBoundary(pending, chunkSamples);
+                var samples = pending.GetRange(0, split).ToArray();
+                pending.RemoveRange(0, split);
+                yield return samples;
+            }
+        }
+        if (pending.Count > 0) yield return pending.ToArray();
+    }
+
+    internal static int FindFileChunkBoundary(IReadOnlyList<float> samples, int preferredEnd)
+    {
+        var window = FileChunkSilenceWindowSamples;
+        var minimumEnd = Math.Max(window, preferredEnd - FileChunkSilenceSearchSamples);
+        for (var start = preferredEnd - window; start >= minimumEnd; start -= window / 4)
+        {
+            double sum = 0;
+            for (var index = 0; index < window; index++)
+            {
+                var sample = samples[start + index];
+                sum += sample * sample;
+            }
+            // Cut in the middle of a quiet window; the following chunk starts
+            // in silence, so the recogniser never has to split a word there.
+            if (Math.Sqrt(sum / window) <= FileChunkSilenceRms)
+                return start + window / 2;
+        }
+        return preferredEnd;
+    }
 
     // Keep ASR from consuming all CPU resources while mpv is decoding/rendering.
     // CrispASR creates native worker threads, so the limit must leave headroom for
@@ -571,6 +611,7 @@ public sealed class AsrWorkerClient : IAsrEngine
         public List<float> Samples { get; } = [];
         public int SampleCount => Samples.Count;
         public int LastDecodedSampleCount { get; set; }
+        public bool PendingSpeech { get; set; }
         public long WindowStartSample { get; private set; }
 
         public void Append(ReadOnlySpan<byte> pcm16)
