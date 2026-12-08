@@ -4,9 +4,10 @@ namespace AIMediaWorker.Asr;
 
 /// <summary>
 /// Reads only the GGUF header/metadata needed to distinguish a CrispASR
-/// Qwen3-ASR model from a llama.cpp multimodal Qwen3 model.  CrispASR uses a
-/// single GGUF containing both the audio encoder and decoder; the
-/// ggml-org/llama.cpp release uses a qwen3vl model plus a separate mmproj.
+/// single-file ASR model (Qwen3-ASR, Cohere Transcribe 2) from a llama.cpp
+/// multimodal Qwen3 model.  CrispASR uses one GGUF containing both the audio
+/// encoder and decoder; the ggml-org/llama.cpp release uses a qwen3vl model
+/// plus a separate mmproj.
 /// </summary>
 internal static class CrispAsrModelFormat
 {
@@ -16,12 +17,12 @@ internal static class CrispAsrModelFormat
     private const ulong MaxMetadataEntries = 100_000;
     private const ulong MaxStringBytes = 16 * 1024 * 1024;
 
-    public static bool IsCrispAsrQwen3Model(string path)
+    public static bool IsSupportedAsrModel(string path)
     {
         try
         {
             var architecture = ReadArchitecture(path);
-            return IsCrispAsrQwen3Architecture(architecture);
+            return IsSupportedArchitecture(architecture);
         }
         catch
         {
@@ -29,7 +30,7 @@ internal static class CrispAsrModelFormat
         }
     }
 
-    public static void ValidateCrispAsrQwen3Model(string path)
+    public static void ValidateSupportedAsrModel(string path)
     {
         string architecture;
         try
@@ -39,10 +40,10 @@ internal static class CrispAsrModelFormat
         catch (Exception exception) when (exception is IOException or InvalidDataException or EndOfStreamException)
         {
             throw new InvalidDataException(
-                $"The Qwen3 model is not a readable GGUF file: {path}", exception);
+                $"The ASR model is not a readable GGUF file: {path}", exception);
         }
 
-        if (IsCrispAsrQwen3Architecture(architecture)) return;
+        if (IsSupportedArchitecture(architecture)) return;
 
         if (architecture.Equals("qwen3vl", StringComparison.OrdinalIgnoreCase))
         {
@@ -55,7 +56,7 @@ internal static class CrispAsrModelFormat
 
         throw new InvalidOperationException(
             $"The model '{path}' has unsupported GGUF architecture '{architecture}'. " +
-            "CrispASR Qwen3 requires architecture=qwen3asr.");
+            "CrispASR requires a Qwen3-ASR (architecture=qwen3asr) or Cohere Transcribe 2 GGUF.");
     }
 
     public static string ReadArchitecture(string path)
@@ -93,9 +94,12 @@ internal static class CrispAsrModelFormat
         throw new InvalidDataException("GGUF metadata does not contain general.architecture.");
     }
 
-    private static bool IsCrispAsrQwen3Architecture(string architecture) =>
+    // The Cohere check stays prefix-based so new Transcribe 2 revisions
+    // (cohere-transcribe-v2, cohere_asr_v2, ...) keep working.
+    private static bool IsSupportedArchitecture(string architecture) =>
         architecture.Equals("qwen3asr", StringComparison.OrdinalIgnoreCase) ||
-        architecture.Equals("qwen3_asr", StringComparison.OrdinalIgnoreCase);
+        architecture.Equals("qwen3_asr", StringComparison.OrdinalIgnoreCase) ||
+        architecture.StartsWith("cohere", StringComparison.OrdinalIgnoreCase);
 
     private static string ReadString(BinaryReader reader)
     {

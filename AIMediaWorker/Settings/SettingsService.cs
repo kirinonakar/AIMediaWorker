@@ -106,7 +106,9 @@ public sealed class SettingsService
         settings.Asr.Precision = AsrPrecision.Auto;
         settings.Asr.ChunkDurationSeconds = double.IsFinite(settings.Asr.ChunkDurationSeconds)
             ? Math.Clamp(settings.Asr.ChunkDurationSeconds, 5, 30) : 30;
-        settings.Asr.ModelPath = AsrSettings.DefaultModelId;
+        var asrModel = AsrModelCatalog.Resolve(settings.Asr.ModelId ?? settings.Asr.ModelPath);
+        settings.Asr.ModelId = asrModel.Id;
+        settings.Asr.ModelPath = asrModel.FileName;
         settings.Asr.AlignerPath = AsrSettings.DefaultAlignerId;
         settings.Asr.WorkerDirectory = string.IsNullOrWhiteSpace(settings.Asr.WorkerDirectory) ? null : settings.Asr.WorkerDirectory.Trim();
         var workerDirectory = AsrRuntimePaths.DefaultWorkerDirectory;

@@ -102,5 +102,6 @@ internal sealed class AboutDialogService
         "libmpv / mpv — GPLv2+ (build-dependent)\nhttps://github.com/mpv-player/mpv\n\n" +
         "FFmpeg — LGPLv2.1+ (build-dependent)\nhttps://ffmpeg.org\n\n" +
         "Silero VAD — MIT License\nhttps://github.com/snakers4/silero-vad\n\n" +
-        "Qwen3-ASR — Apache License 2.0\nhttps://github.com/QwenLM/Qwen3-ASR";
+        "Qwen3-ASR — Apache License 2.0\nhttps://github.com/QwenLM/Qwen3-ASR\n\n" +
+        "Cohere Transcribe 2 / Transcribe 2 Nano — Apache License 2.0\nhttps://huggingface.co/CohereLabs/cohere-transcribe-2.0";
 }

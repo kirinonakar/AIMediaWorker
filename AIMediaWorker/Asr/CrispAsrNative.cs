@@ -150,7 +150,7 @@ internal static class CrispAsrNative
         // qwen3-1.7b to the native dispatcher.
         var parameters = new OpenParams { AbiVersion = 1, Threads = nThreads, UseGpu = useGpu ? 1 : 0 };
         var session = crispasr_session_open_with_params(modelPath, null, in parameters);
-        if (session == 0) throw new InvalidOperationException($"CrispASR could not open the Qwen3 session for '{modelPath}'.");
+        if (session == 0) throw new InvalidOperationException($"CrispASR could not open the ASR session for '{modelPath}'.");
         return session;
     }
 

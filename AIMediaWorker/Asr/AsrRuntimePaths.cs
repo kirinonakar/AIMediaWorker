@@ -3,6 +3,8 @@ namespace AIMediaWorker.Asr;
 public static class AsrRuntimePaths
 {
     public const string AsrModelFileName = "Qwen3-ASR-1.7B-Q8_0.gguf";
+    public const string Transcribe2ModelFileName = "Cohere-Transcribe-2-Q8_0.gguf";
+    public const string Transcribe2NanoModelFileName = "Cohere-Transcribe-2-Nano-Q8_0.gguf";
     public const string AlignerModelFileName = "qwen3-forced-aligner-0.6b-q8_0.gguf";
     public const string WorkerFolderName = "asr-worker";
 

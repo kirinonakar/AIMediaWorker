@@ -71,6 +71,9 @@ public sealed class AsrSettings
     // Custom asr-worker folder holding crispasr, ffmpeg, and models. Null uses
     // the default folder beside the executable.
     public string? WorkerDirectory { get; set; }
+    // Catalog id from AsrModelCatalog; ModelPath keeps the GGUF file name the
+    // engine loads, so older settings files continue to resolve.
+    public string? ModelId { get; set; } = AsrModelCatalog.Qwen3Id;
     public string? ModelPath { get; set; } = DefaultModelId;
     public string? AlignerPath { get; set; } = DefaultAlignerId;
     public string CrispAsrRuntimeDirectory { get; set; } = AsrRuntimePaths.CrispAsrRuntimeDirectory;

@@ -157,6 +157,9 @@ namespace AIMediaWorker
                 var launchSource = GetLaunchSource();
                 var settings = await _settingsLoadTask;
                 AsrRuntimePaths.SetWorkerDirectory(settings.Asr.WorkerDirectory);
+                // Apply a CrispASR update staged while the previous runtime was
+                // loaded. This runs before any native session can open the DLL.
+                try { AsrInstallationService.TryApplyPendingCrispAsr(AsrRuntimePaths.WorkerDirectory); } catch { }
                 UiFontService.Apply(settings.General.UiFontFamily);
                 StartupProfiler.Mark("localization-apply-start");
                 LocalizationService.Apply(settings.General.Language);

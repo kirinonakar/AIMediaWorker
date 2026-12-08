@@ -44,6 +44,7 @@ public sealed partial class SettingsWindow : Window
     public IReadOnlyList<string> LiveCaptionEngines { get; } = Array.AsReadOnly<string>([L("LiveCaptionEngineLocalOption"), L("LiveCaptionEngineGeminiOption")]);
     public Array AsrDevices { get; } = new[] { AsrDevice.Auto, AsrDevice.Cpu };
     public Array Precisions { get; } = new[] { AsrPrecision.Auto };
+    public IReadOnlyList<AsrModelDefinition> AsrModels { get; } = AsrModelCatalog.Models;
     public Array ThinkingLevels { get; } = Enum.GetValues<ThinkingLevel>();
     public IReadOnlyList<FileAssociationOption> AssociationOptions { get; } = WindowsFileAssociationService.SupportedExtensions.Select(extension => new FileAssociationOption(extension)).ToArray();
     public string[] Providers { get; } = ["Unsloth Desktop", "Ollama", "LM Studio", "Google", "OllamaCloud", "OpenCodeGo", "OpenCodeZen"];
@@ -256,7 +257,7 @@ public sealed partial class SettingsWindow : Window
         HardwareCombo.SelectedItem = _settings.Playback.HardwareDecoder; HdrOutputCombo.SelectedItem = _settings.Playback.HdrOutput; RtxCombo.SelectedItem = _settings.Playback.RtxVideoSuperResolution; VolumeBox.Value = _settings.Playback.DefaultVolume; SeekBox.Value = _settings.Playback.SeekIntervalSeconds; ToolbarIconSizeCombo.SelectedIndex = _settings.Playback.UseLargeToolbarIcons ? 1 : 0;
         RendererBox.Text = _settings.Playback.Renderer; AudioLanguageBox.Text = _settings.Playback.DefaultAudioLanguage ?? string.Empty; SubtitleLanguageBox.Text = _settings.Playback.DefaultSubtitleLanguage ?? string.Empty;
         SubtitleFontButton.Content = _settings.Subtitle.FontFamily; SubtitleSizeBox.Value = _settings.Subtitle.FontSize; CueDurationBox.Value = _settings.Subtitle.Segmentation.MaximumCueSeconds; SetColorPicker(SubtitleColorPicker, SubtitleColorPreview, SubtitleColorValue, _settings.Subtitle.Color, Color.FromArgb(255, 255, 255, 255)); SetColorPicker(SubtitleBackgroundPicker, SubtitleBackgroundPreview, SubtitleBackgroundValue, _settings.Subtitle.Background, Color.FromArgb(128, 0, 0, 0)); OutlineBox.Value = _settings.Subtitle.Outline; BottomMarginBox.Value = _settings.Subtitle.BottomMargin; EncodingBox.Text = _settings.Subtitle.Encoding; MinCueDurationBox.Value = _settings.Subtitle.Segmentation.MinimumCueSeconds; MaxLinesBox.Value = _settings.Subtitle.Segmentation.MaximumLines; TargetCharsBox.Value = _settings.Subtitle.Segmentation.TargetCharactersPerLine; SilenceSplitBox.Value = _settings.Subtitle.Segmentation.SilenceSplitSeconds; MaximumCpsBox.Value = _settings.Subtitle.Segmentation.MaximumCharactersPerSecond;
-        AsrModelBox.Text = AsrSettings.DefaultModelId; AlignerBox.Text = AsrSettings.DefaultAlignerId; AsrWorkerFolderBox.Text = _settings.Asr.WorkerDirectory ?? string.Empty; CrispAsrRuntimeBox.Text = _settings.Asr.CrispAsrRuntimeDirectory; AsrModelFolderBox.Text = AsrRuntimePaths.WorkerDirectory; AsrDeviceCombo.SelectedItem = _settings.Asr.Device; PrecisionCombo.SelectedItem = _settings.Asr.Precision; VadCheck.IsChecked = _settings.Asr.UseVad; AsrLanguageBox.Text = _settings.Asr.Language; ChunkDurationBox.Value = _settings.Asr.ChunkDurationSeconds;
+        AsrModelCombo.SelectedItem = AsrModelCatalog.Resolve(_settings.Asr.ModelId); AlignerBox.Text = AsrSettings.DefaultAlignerId; AsrWorkerFolderBox.Text = _settings.Asr.WorkerDirectory ?? string.Empty; CrispAsrRuntimeBox.Text = _settings.Asr.CrispAsrRuntimeDirectory; AsrModelFolderBox.Text = AsrRuntimePaths.WorkerDirectory; AsrDeviceCombo.SelectedItem = _settings.Asr.Device; PrecisionCombo.SelectedItem = _settings.Asr.Precision; VadCheck.IsChecked = _settings.Asr.UseVad; AsrLanguageBox.Text = _settings.Asr.Language; ChunkDurationBox.Value = _settings.Asr.ChunkDurationSeconds;
         NetworkTimeoutBox.Value = _settings.Network.TimeoutSeconds; ProxyBox.Text = _settings.Network.Proxy ?? string.Empty; CaptureFolderBox.Text = _settings.Capture.CaptureFolder ?? string.Empty; CameraIdBox.Text = _settings.Capture.CameraDeviceId ?? string.Empty; MicrophoneIdBox.Text = _settings.Capture.MicrophoneDeviceId ?? string.Empty; CaptureWidthBox.Value = _settings.Capture.Width; CaptureHeightBox.Value = _settings.Capture.Height; CaptureFpsBox.Value = _settings.Capture.FrameRate; SetColorPicker(CaptionTextColorPicker, CaptionTextColorPreview, CaptionTextColorValue, _settings.Capture.CaptionTextColor, Color.FromArgb(255, 255, 255, 255)); SetColorPicker(CaptionBackgroundPicker, CaptionBackgroundPreview, CaptionBackgroundValue, _settings.Capture.CaptionBackgroundColor, Color.FromArgb(160, 0, 0, 0)); CaptionSizeBox.Value = _settings.Capture.CaptionFontSize; CaptionPositionCombo.SelectedItem = _settings.Capture.CaptionPosition; CaptionLinesBox.Value = _settings.Capture.CaptionMaximumLines;
         ProviderCombo.SelectedItem = _settings.Llm.Provider.Equals("Unsloth", StringComparison.OrdinalIgnoreCase) ? "Unsloth Desktop" : _settings.Llm.Provider; ModelBox.Text = _settings.Llm.Model ?? string.Empty; ThinkingCombo.SelectedItem = _settings.Llm.ThinkingLevel; TranslationLanguageBox.Text = _settings.Llm.TranslationLanguage; LiveCaptionEngineCombo.SelectedIndex = _settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate ? 1 : 0; GeminiLiveModelBox.Text = _settings.Llm.GeminiLiveModel;
         var rtx = new GraphicsCapabilityService().DetectRtxVideoSuperResolution();
@@ -276,6 +277,7 @@ public sealed partial class SettingsWindow : Window
             : registeredExtensions.Count > 0
                 ? L("FileAssociationsRegisteredStatus")
                 : L("FileAssociationsNotRegisteredStatus");
+        RefreshAsrRuntimeState();
     }
 
     private async void OnFontFlyoutOpening(object sender, object e)
@@ -437,13 +439,15 @@ public sealed partial class SettingsWindow : Window
         {
             var workerDirectory = ResolveAsrWorkerDirectory(AsrWorkerFolderBox.Text);
             var progress = new Progress<AsrInstallationProgress>(UpdateAsrInstallationProgress);
-            await new AsrInstallationService(workerDirectory).InstallAsync(progress, _asrInstallCancellation.Token);
+            var model = SelectedAsrModel;
+            await new AsrInstallationService(workerDirectory).InstallAsync(progress, _asrInstallCancellation.Token, model.Id);
             AsrRuntimePaths.SetWorkerDirectory(workerDirectory);
             _settings.Asr.WorkerDirectory = EmptyToNull(AsrWorkerFolderBox.Text);
             CrispAsrRuntimeBox.Text = AsrRuntimePaths.CrispAsrRuntimeDirectory;
             AsrModelFolderBox.Text = AsrRuntimePaths.WorkerDirectory;
             _settings.Asr.CrispAsrRuntimeDirectory = AsrRuntimePaths.CrispAsrRuntimeDirectory;
-            _settings.Asr.ModelPath = AsrSettings.DefaultModelId;
+            _settings.Asr.ModelId = model.Id;
+            _settings.Asr.ModelPath = model.FileName;
             _settings.Asr.AlignerPath = AsrSettings.DefaultAlignerId;
             await _service.SaveAsync(_settings);
             AsrInstallProgressBar.IsIndeterminate = false;
@@ -472,37 +476,147 @@ public sealed partial class SettingsWindow : Window
             _asrInstallCancellation.Dispose();
             _asrInstallCancellation = null;
             InstallAsrButton.IsEnabled = true;
+            RefreshAsrRuntimeState();
+        }
+    }
+
+    private async void OnUpgradeAsrClick(object sender, RoutedEventArgs e)
+    {
+        if (_asrInstallCancellation is not null) return;
+        _asrInstallCancellation = new CancellationTokenSource();
+        InstallAsrButton.IsEnabled = false;
+        UpgradeAsrButton.IsEnabled = false;
+        AsrInstallProgressBar.Visibility = Visibility.Visible;
+        AsrInstallProgressBar.IsIndeterminate = true;
+        AsrInstallStatusText.Text = L("AsrUpgradeStartingMessage");
+        try
+        {
+            var workerDirectory = ResolveAsrWorkerDirectory(AsrWorkerFolderBox.Text);
+            var progress = new Progress<AsrInstallationProgress>(UpdateAsrInstallationProgress);
+            await new AsrInstallationService(workerDirectory).UpgradeCrispAsrAsync(progress, _asrInstallCancellation.Token);
+            AsrRuntimePaths.SetWorkerDirectory(workerDirectory);
+            _settings.Asr.WorkerDirectory = EmptyToNull(AsrWorkerFolderBox.Text);
+            _settings.Asr.CrispAsrRuntimeDirectory = AsrRuntimePaths.CrispAsrRuntimeDirectory;
+            CrispAsrRuntimeBox.Text = AsrRuntimePaths.CrispAsrRuntimeDirectory;
+            AsrModelFolderBox.Text = AsrRuntimePaths.WorkerDirectory;
+            await _service.SaveAsync(_settings);
+            // The runtime cannot be replaced while speech recognition holds the
+            // DLL, so report a staged update instead of a failure.
+            var pending = AsrInstallationService.HasPendingCrispAsr(workerDirectory);
+            AsrInstallProgressBar.IsIndeterminate = false;
+            AsrInstallProgressBar.Value = 100;
+            AsrInstallStatusText.Text = L(pending ? "AsrUpgradePendingStatus" : "AsrUpgradeCompleteMessage");
+            StatusBar.Title = L(pending ? "AsrUpgradePendingTitle" : "AsrUpgradeCompleteTitle");
+            StatusBar.Message = pending
+                ? F("AsrUpgradePendingDetail", AsrRuntimePaths.CrispAsrRuntimeDirectory, AsrInstallationService.CrispAsrVersion)
+                : F("AsrUpgradeCompleteDetail", AsrRuntimePaths.CrispAsrRuntimeDirectory);
+            StatusBar.Severity = pending ? InfoBarSeverity.Warning : InfoBarSeverity.Success;
+            StatusBar.IsOpen = true;
+        }
+        catch (OperationCanceledException)
+        {
+            AsrInstallStatusText.Text = L("AsrInstallCancelledMessage");
+        }
+        catch (Exception exception)
+        {
+            AsrInstallProgressBar.IsIndeterminate = false;
+            AsrInstallStatusText.Text = L("AsrUpgradeFailedMessage");
+            StatusBar.Title = L("AsrUpgradeFailedTitle");
+            StatusBar.Message = exception.Message;
+            StatusBar.Severity = InfoBarSeverity.Error;
+            StatusBar.IsOpen = true;
+        }
+        finally
+        {
+            _asrInstallCancellation.Dispose();
+            _asrInstallCancellation = null;
+            InstallAsrButton.IsEnabled = true;
+            UpgradeAsrButton.IsEnabled = true;
+            RefreshAsrRuntimeState();
+        }
+    }
+
+    private AsrModelDefinition SelectedAsrModel =>
+        AsrModelCombo.SelectedItem as AsrModelDefinition ?? AsrModelCatalog.Resolve(_settings.Asr.ModelId);
+
+    private void OnAsrModelChanged(object sender, SelectionChangedEventArgs e) => RefreshAsrRuntimeState();
+
+    private void RefreshAsrRuntimeState()
+    {
+        try
+        {
+            var workerDirectory = AsrRuntimePaths.ResolveWorkerDirectory(AsrWorkerFolderBox.Text);
+            var runtimeDirectory = Path.Combine(workerDirectory, "crispasr");
+            var installedVersion = AsrInstallationService.TryReadInstalledCrispAsrVersion(runtimeDirectory);
+            var upgradeAvailable = AsrInstallationService.IsCrispAsrUpgradeAvailable(runtimeDirectory);
+            var pending = AsrInstallationService.HasPendingCrispAsr(workerDirectory);
+            UpgradeAsrButton.Visibility = upgradeAvailable ? Visibility.Visible : Visibility.Collapsed;
+            AsrRuntimeVersionText.Text = pending
+                ? F("AsrRuntimePendingText", AsrInstallationService.CrispAsrVersion)
+                : !AsrInstallationService.IsCrispAsrInstalled(runtimeDirectory)
+                    ? L("AsrRuntimeMissingText")
+                    : !upgradeAvailable
+                        ? F("AsrRuntimeVersionCurrentText", AsrInstallationService.CrispAsrVersion)
+                        : installedVersion is null
+                            ? F("AsrRuntimeVersionUnknownText", AsrInstallationService.CrispAsrVersion)
+                            : F("AsrRuntimeVersionOutdatedText", installedVersion, AsrInstallationService.CrispAsrVersion);
+
+            var model = SelectedAsrModel;
+            var modelPath = Path.Combine(workerDirectory, "models", model.FileName);
+            AsrModelStateText.Text = File.Exists(modelPath) && new FileInfo(modelPath).Length > 0
+                ? F("AsrModelInstalledText", model.DisplayName)
+                : F("AsrModelNotInstalledText", model.DisplayName);
+        }
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException
+            or System.Security.SecurityException or IOException or UnauthorizedAccessException)
+        {
+            // A half-written or unreadable worker folder must not take the dialog down.
         }
     }
 
     private void UpdateAsrInstallationProgress(AsrInstallationProgress update)
     {
-        if (update.Progress is { } value)
+        // Progress callbacks run outside the try/catch of the click handler, so a
+        // layout or localization hiccup here would otherwise terminate the process.
+        try
         {
-            AsrInstallProgressBar.IsIndeterminate = false;
-            AsrInstallProgressBar.Value = value * 100;
-        }
-        else
-        {
-            AsrInstallProgressBar.IsIndeterminate = true;
-        }
+            if (update.Progress is { } value)
+            {
+                AsrInstallProgressBar.IsIndeterminate = false;
+                AsrInstallProgressBar.Value = double.IsFinite(value) ? Math.Clamp(value, 0, 1) * 100 : 0;
+            }
+            else
+            {
+                AsrInstallProgressBar.IsIndeterminate = true;
+            }
 
-        var detail = update.TotalBytes > 0
-            ? $"{FormatBytes(update.DownloadedBytes)} / {FormatBytes(update.TotalBytes)}"
-            : update.Message;
-        AsrInstallStatusText.Text = update.Stage switch
+            var detail = update.TotalBytes > 0
+                ? $"{FormatBytes(update.DownloadedBytes)} / {FormatBytes(update.TotalBytes)}"
+                : update.Message;
+            var status = update.Stage switch
+            {
+                "runtime" => F("AsrInstallRuntimeMessage", detail),
+                "runtime-upgrade" => F("AsrUpgradeRuntimeMessage", detail),
+                "runtime-skipped" => L("AsrInstallRuntimeSkippedMessage"),
+                "runtime-complete" => L("AsrInstallRuntimeCompleteMessage"),
+                "runtime-pending" => F("AsrUpgradePendingMessage", update.Message),
+                "upgrade-complete" => L("AsrUpgradeCompleteMessage"),
+                "requirements" => F("AsrInstallRequirementsMessage", update.Message),
+                "requirements-skipped" => F("AsrInstallRequirementsSkippedMessage", update.Message),
+                "requirements-complete" => L("AsrInstallRequirementsCompleteMessage"),
+                "asr-skipped" or "aligner-skipped" => F("AsrInstallModelSkippedMessage", update.Message),
+                "asr" or "aligner" => F("AsrInstallModelMessage", update.Message, detail),
+                "complete" => L("AsrInstallCompleteMessage"),
+                _ => detail
+            };
+            // Re-assigning identical text re-runs layout on every tick.
+            if (!string.Equals(AsrInstallStatusText.Text, status, StringComparison.Ordinal))
+                AsrInstallStatusText.Text = status;
+        }
+        catch (Exception exception) when (exception is ArgumentException or InvalidOperationException
+            or Microsoft.UI.Xaml.Markup.XamlParseException or System.Runtime.InteropServices.COMException)
         {
-            "runtime" => F("AsrInstallRuntimeMessage", detail),
-            "runtime-skipped" => L("AsrInstallRuntimeSkippedMessage"),
-            "runtime-complete" => L("AsrInstallRuntimeCompleteMessage"),
-            "requirements" => F("AsrInstallRequirementsMessage", update.Message),
-            "requirements-skipped" => F("AsrInstallRequirementsSkippedMessage", update.Message),
-            "requirements-complete" => L("AsrInstallRequirementsCompleteMessage"),
-            "asr-skipped" or "aligner-skipped" => F("AsrInstallModelSkippedMessage", update.Message),
-            "asr" or "aligner" => F("AsrInstallModelMessage", update.Message, detail),
-            "complete" => L("AsrInstallCompleteMessage"),
-            _ => detail
-        };
+        }
     }
 
     private static string FormatBytes(long bytes)
@@ -553,7 +667,7 @@ public sealed partial class SettingsWindow : Window
             _settings.General.Language = (AppLanguage)(LanguageCombo.SelectedItem ?? AppLanguage.Default); _settings.General.Theme = (AppTheme)(ThemeCombo.SelectedItem ?? AppTheme.Dark); _settings.General.UiFontFamily = UiFontButton.Content?.ToString() ?? GeneralSettings.DefaultUiFontFamily; _settings.General.RecentMediaCount = (int)RecentCountBox.Value; _settings.General.ResumePlayback = ResumeCheck.IsChecked == true; _settings.General.DefaultFolder = EmptyToNull(DefaultFolderBox.Text);
             _settings.Playback.HardwareDecoder = (HardwareDecoder)(HardwareCombo.SelectedItem ?? HardwareDecoder.Auto); _settings.Playback.HdrOutput = (HdrOutputMode)(HdrOutputCombo.SelectedItem ?? HdrOutputMode.Auto); _settings.Playback.RtxVideoSuperResolution = (RtxVideoSuperResolutionMode)(RtxCombo.SelectedItem ?? RtxVideoSuperResolutionMode.Auto); _settings.Playback.DefaultVolume = VolumeBox.Value; _settings.Playback.SeekIntervalSeconds = SeekBox.Value; _settings.Playback.UseLargeToolbarIcons = ToolbarIconSizeCombo.SelectedIndex == 1; _settings.Playback.Renderer = RendererBox.Text.Trim(); _settings.Playback.DefaultAudioLanguage = EmptyToNull(AudioLanguageBox.Text); _settings.Playback.DefaultSubtitleLanguage = EmptyToNull(SubtitleLanguageBox.Text);
             _settings.Subtitle.FontFamily = SubtitleFontButton.Content?.ToString() ?? SubtitleSettings.DefaultFontFamily; _settings.Subtitle.FontSize = SubtitleSizeBox.Value; _settings.Subtitle.Segmentation.MaximumCueSeconds = CueDurationBox.Value; _settings.Subtitle.Color = FormatColor(SubtitleColorPicker.Color); _settings.Subtitle.Background = FormatColor(SubtitleBackgroundPicker.Color); _settings.Subtitle.Outline = OutlineBox.Value; _settings.Subtitle.BottomMargin = (int)BottomMarginBox.Value; _settings.Subtitle.Encoding = EncodingBox.Text; _settings.Subtitle.Segmentation.MinimumCueSeconds = MinCueDurationBox.Value; _settings.Subtitle.Segmentation.MaximumLines = (int)MaxLinesBox.Value; _settings.Subtitle.Segmentation.TargetCharactersPerLine = (int)TargetCharsBox.Value; _settings.Subtitle.Segmentation.SilenceSplitSeconds = SilenceSplitBox.Value; _settings.Subtitle.Segmentation.MaximumCharactersPerSecond = MaximumCpsBox.Value;
-            _settings.Asr.ModelPath = AsrSettings.DefaultModelId; _settings.Asr.AlignerPath = AsrSettings.DefaultAlignerId; AsrRuntimePaths.SetWorkerDirectory(ResolveAsrWorkerDirectory(AsrWorkerFolderBox.Text)); _settings.Asr.WorkerDirectory = EmptyToNull(AsrWorkerFolderBox.Text); _settings.Asr.CrispAsrRuntimeDirectory = AsrRuntimePaths.CrispAsrRuntimeDirectory; _settings.Asr.Device = (AsrDevice)(AsrDeviceCombo.SelectedItem ?? AsrDevice.Auto); _settings.Asr.Precision = (AsrPrecision)(PrecisionCombo.SelectedItem ?? AsrPrecision.Auto); _settings.Asr.UseVad = VadCheck.IsChecked == true; _settings.Asr.Language = AsrLanguageBox.Text.Trim(); _settings.Asr.ChunkDurationSeconds = ChunkDurationBox.Value;
+            _settings.Asr.ModelId = SelectedAsrModel.Id; _settings.Asr.ModelPath = SelectedAsrModel.FileName; _settings.Asr.AlignerPath = AsrSettings.DefaultAlignerId; AsrRuntimePaths.SetWorkerDirectory(ResolveAsrWorkerDirectory(AsrWorkerFolderBox.Text)); _settings.Asr.WorkerDirectory = EmptyToNull(AsrWorkerFolderBox.Text); _settings.Asr.CrispAsrRuntimeDirectory = AsrRuntimePaths.CrispAsrRuntimeDirectory; _settings.Asr.Device = (AsrDevice)(AsrDeviceCombo.SelectedItem ?? AsrDevice.Auto); _settings.Asr.Precision = (AsrPrecision)(PrecisionCombo.SelectedItem ?? AsrPrecision.Auto); _settings.Asr.UseVad = VadCheck.IsChecked == true; _settings.Asr.Language = AsrLanguageBox.Text.Trim(); _settings.Asr.ChunkDurationSeconds = ChunkDurationBox.Value;
             _settings.Network.TimeoutSeconds = (int)NetworkTimeoutBox.Value; _settings.Network.Proxy = EmptyToNull(ProxyBox.Text); _settings.Capture.CaptureFolder = EmptyToNull(CaptureFolderBox.Text); _settings.Capture.CameraDeviceId = EmptyToNull(CameraIdBox.Text); _settings.Capture.MicrophoneDeviceId = EmptyToNull(MicrophoneIdBox.Text); _settings.Capture.Width = (int)CaptureWidthBox.Value; _settings.Capture.Height = (int)CaptureHeightBox.Value; _settings.Capture.FrameRate = (int)CaptureFpsBox.Value; _settings.Capture.CaptionFontSize = CaptionSizeBox.Value; _settings.Capture.CaptionTextColor = FormatColor(CaptionTextColorPicker.Color); _settings.Capture.CaptionBackgroundColor = FormatColor(CaptionBackgroundPicker.Color); _settings.Capture.CaptionPosition = CaptionPositionCombo.SelectedItem?.ToString() ?? "Bottom"; _settings.Capture.CaptionMaximumLines = (int)CaptionLinesBox.Value;
             _settings.Llm.Provider = ProviderCombo.SelectedItem?.ToString() ?? "Unsloth Desktop"; _settings.Llm.Model = EmptyToNull(ModelBox.Text); _settings.Llm.ThinkingLevel = (ThinkingLevel)(ThinkingCombo.SelectedItem ?? ThinkingLevel.Default); _settings.Llm.TranslationLanguage = TranslationLanguageBox.Text.Trim(); _settings.Llm.LiveTranslate = LiveCaptionEngineCombo.SelectedIndex == 1 ? LiveTranslateMode.GeminiLiveTranslate : LiveTranslateMode.LocalLlm; _settings.Llm.GeminiLiveModel = string.IsNullOrWhiteSpace(GeminiLiveModelBox.Text) ? LlmSettings.DefaultGeminiLiveModel : GeminiLiveModelBox.Text.Trim();
             if (!string.IsNullOrEmpty(ApiKeyBox.Password)) _credentials.Save(CredentialIdentifier.ForLlm(_settings.Llm.Provider), _settings.Llm.Provider, ApiKeyBox.Password);
@@ -633,6 +747,7 @@ public sealed partial class SettingsWindow : Window
             var workerDirectory = AsrRuntimePaths.ResolveWorkerDirectory(AsrWorkerFolderBox.Text);
             CrispAsrRuntimeBox.Text = Path.Combine(workerDirectory, "crispasr");
             AsrModelFolderBox.Text = workerDirectory;
+            RefreshAsrRuntimeState();
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or System.Security.SecurityException or IOException) { }
     }

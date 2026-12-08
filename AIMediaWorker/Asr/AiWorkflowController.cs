@@ -363,7 +363,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var audio = AsrAudioTrackSelection.Resolve(source, audioTracks);
         var document = preserveExisting ? _host.Document : new SubtitleDocument();
         var track = document.EnsureTrack("srt");
-        if (string.IsNullOrWhiteSpace(track.Name)) track.Name = "Qwen3-ASR";
+        if (string.IsNullOrWhiteSpace(track.Name)) track.Name = AsrModelCatalog.Resolve(_host.Settings.Asr.ModelId).DisplayName;
         var generationStart = preserveExisting ? FindGenerationStartMicroseconds(track, startMicroseconds) : Math.Max(0, startMicroseconds);
         var translateGeneratedCues = TranslateEnabled;
 

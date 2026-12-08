@@ -86,6 +86,7 @@ public sealed class AsrWorkerClient : IAsrEngine
         var runtimeDirectory = _runtimeDirectory ?? throw new InvalidOperationException("StartAsync must be called before loading an ASR model.");
         var resolvedModelPath = ResolveModelPath(modelPath, runtimeDirectory);
         var resolvedAlignerPath = ResolveModelPath(alignerPath ?? AsrRuntimePaths.AlignerModelFileName, runtimeDirectory);
+        var model = AsrModelCatalog.Resolve(Path.GetFileName(resolvedModelPath));
 
         if (!File.Exists(resolvedModelPath))
         {
@@ -97,12 +98,12 @@ public sealed class AsrWorkerClient : IAsrEngine
                 Message = $"Model not found: {resolvedModelPath}"
             });
             SetState(AsrWorkerState.Ready);
-            throw new AsrWorkerException("MODEL_NOT_FOUND", $"The Qwen3 ASR model was not found: {resolvedModelPath}");
+            throw new AsrWorkerException("MODEL_NOT_FOUND", $"The ASR model was not found: {resolvedModelPath}");
         }
 
         try
         {
-            CrispAsrModelFormat.ValidateCrispAsrQwen3Model(resolvedModelPath);
+            CrispAsrModelFormat.ValidateSupportedAsrModel(resolvedModelPath);
         }
         catch (Exception exception) when (exception is InvalidDataException or InvalidOperationException)
         {
@@ -110,7 +111,9 @@ public sealed class AsrWorkerClient : IAsrEngine
             throw new AsrWorkerException("MODEL_FORMAT_ERROR", exception.Message);
         }
 
-        if (!File.Exists(resolvedAlignerPath))
+        // Cohere Transcribe 2 returns native word timestamps, so the Qwen3
+        // forced aligner is optional for those models.
+        if (model.UsesQwen3Aligner && !File.Exists(resolvedAlignerPath))
         {
             progress?.Report(new AsrEvent
             {
@@ -131,7 +134,7 @@ public sealed class AsrWorkerClient : IAsrEngine
             Stage = "loading",
             Progress = 0.05,
             ElapsedSeconds = 0,
-            Message = $"Loading {Path.GetFileName(resolvedModelPath)} with CrispASR qwen3"
+            Message = $"Loading {Path.GetFileName(resolvedModelPath)} with CrispASR"
         });
 
         nint newSession = 0;
@@ -150,7 +153,7 @@ public sealed class AsrWorkerClient : IAsrEngine
                     previousSession = _session;
                     _session = newSession;
                     _modelPath = resolvedModelPath;
-                    _alignerPath = resolvedAlignerPath;
+                    _alignerPath = model.UsesQwen3Aligner ? resolvedAlignerPath : null;
                     _device = device;
                     newSession = 0;
                 }
@@ -168,7 +171,7 @@ public sealed class AsrWorkerClient : IAsrEngine
                 Stage = "loading",
                 Progress = 1,
                 ElapsedSeconds = (int)Math.Round(stopwatch.Elapsed.TotalSeconds),
-                Message = "CrispASR Qwen3 ASR and forced aligner are ready."
+                Message = "CrispASR ASR model is ready."
             });
         }
         catch (OperationCanceledException)
@@ -515,7 +518,7 @@ public sealed class AsrWorkerClient : IAsrEngine
     {
         lock (_lifecycleLock)
         {
-            if (_session == 0) throw new AsrWorkerException("MODEL_NOT_LOADED", "Load the Qwen3 ASR model before starting recognition.");
+            if (_session == 0) throw new AsrWorkerException("MODEL_NOT_LOADED", "Load the ASR model before starting recognition.");
         }
     }
 
@@ -523,7 +526,7 @@ public sealed class AsrWorkerClient : IAsrEngine
     {
         lock (_lifecycleLock)
         {
-            if (_session == 0) throw new AsrWorkerException("MODEL_NOT_LOADED", "Load the Qwen3 ASR model before starting recognition.");
+            if (_session == 0) throw new AsrWorkerException("MODEL_NOT_LOADED", "Load the ASR model before starting recognition.");
             return _session;
         }
     }
