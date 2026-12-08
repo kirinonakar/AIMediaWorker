@@ -27,7 +27,7 @@ public static class LiveTranslationDisplay
         var start = 0;
         for (var index = 0; index < normalized.Length; index++)
         {
-            if (!IsSentenceTerminator(normalized, index)) continue;
+            if (!SubtitlePunctuation.IsSentenceTerminator(normalized, index)) continue;
             while (index + 1 < normalized.Length &&
                 (SubtitlePunctuation.IsSentenceTerminator(normalized[index + 1]) ||
                  SubtitlePunctuation.IsClosingCharacter(normalized[index + 1]))) index++;
@@ -39,14 +39,6 @@ public static class LiveTranslationDisplay
             sentences[^1].Length > MaximumUnfinishedCharacters)
             sentences[^1] = TrimToNewest(sentences[^1]);
         return sentences;
-    }
-
-    private static bool IsSentenceTerminator(string text, int index)
-    {
-        if (!SubtitlePunctuation.IsSentenceTerminator(text[index])) return false;
-        // A period inside a number (3.5) does not end a sentence.
-        return !(text[index] == '.' && index > 0 && index + 1 < text.Length &&
-            char.IsDigit(text[index - 1]) && char.IsDigit(text[index + 1]));
     }
 
     private static void AddUnit(List<string> sentences, string value)

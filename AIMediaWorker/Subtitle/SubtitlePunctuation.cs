@@ -13,6 +13,14 @@ public static class SubtitlePunctuation
     public static bool IsClauseTerminator(char character) => ClauseTerminators.Contains(character);
     public static bool IsClosingCharacter(char character) => ClosingCharacters.Contains(character);
 
+    // A period inside a number (3.14) is a decimal point, not a sentence end.
+    public static bool IsSentenceTerminator(string text, int index)
+    {
+        if (index < 0 || index >= text.Length || !IsSentenceTerminator(text[index])) return false;
+        return !(text[index] == '.' && index > 0 && index + 1 < text.Length &&
+            char.IsDigit(text[index - 1]) && char.IsDigit(text[index + 1]));
+    }
+
     public static bool EndsSentence(string text)
     {
         var index = text.Length - 1;

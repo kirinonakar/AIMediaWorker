@@ -740,8 +740,8 @@ public sealed partial class WindowsCaptionWindow : Window
         for (var index = 0; index < _pendingCommittedSource.Length; index++)
         {
             var character = _pendingCommittedSource[index];
-            if (!IsClauseBoundary(character)) continue;
-            var completesSentence = SubtitlePunctuation.IsSentenceTerminator(character) ||
+            if (!IsClauseBoundary(_pendingCommittedSource, index)) continue;
+            var completesSentence = SubtitlePunctuation.IsSentenceTerminator(_pendingCommittedSource, index) ||
                 SubtitlePunctuation.IsComma(character) &&
                 LiveCaptionDisplaySegmenter.IsJapaneseText(_settings.Asr.Language, _pendingCommittedSource);
             var end = index + 1;
@@ -794,8 +794,8 @@ public sealed partial class WindowsCaptionWindow : Window
         if (_translationSourceContext.Length > 480) _translationSourceContext = _translationSourceContext[^480..].TrimStart();
     }
 
-    private static bool IsClauseBoundary(char character) =>
-        SubtitlePunctuation.IsSentenceTerminator(character) || SubtitlePunctuation.IsClauseTerminator(character);
+    private static bool IsClauseBoundary(string text, int index) =>
+        SubtitlePunctuation.IsSentenceTerminator(text, index) || SubtitlePunctuation.IsClauseTerminator(text[index]);
 
     private static bool IsSentenceComplete(string text)
     {

@@ -184,6 +184,18 @@ public sealed class AsrTests
         Assert.Equal([source], sentences);
     }
 
+    [Fact]
+    public void LiveCaptionDisplaySegmenterKeepsDecimalNumbersTogether()
+    {
+        const string source = "남은 시간은 3.4초입니다. 다음 값은 12.5입니다.";
+
+        var sentences = LiveCaptionDisplaySegmenter.Split(source, "ko");
+
+        Assert.Equal(["남은 시간은 3.4초입니다.", "다음 값은 12.5입니다."], sentences);
+        Assert.False(SubtitlePunctuation.IsSentenceTerminator("3.4", 1));
+        Assert.True(SubtitlePunctuation.IsSentenceTerminator("3.4.", 3));
+    }
+
     private static AsrWord Word(string text, long endMicroseconds) => new()
     {
         StartMicroseconds = Math.Max(0, endMicroseconds - 400_000),

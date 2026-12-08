@@ -245,7 +245,7 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
         var text = _pendingText;
         for (var index = 0; index < text.Length; index++)
         {
-            if (!SubtitlePunctuation.IsSentenceTerminator(text[index])) continue;
+            if (!SubtitlePunctuation.IsSentenceTerminator(text, index)) continue;
             var end = index + 1;
             while (end < text.Length && SubtitlePunctuation.IsClosingCharacter(text[end])) end++;
             var candidate = text[..end].Trim();

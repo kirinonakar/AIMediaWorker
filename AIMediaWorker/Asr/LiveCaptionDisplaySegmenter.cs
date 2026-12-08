@@ -26,7 +26,7 @@ public static class LiveCaptionDisplaySegmenter
         var start = 0;
         for (var index = 0; index < normalized.Length; index++)
         {
-            var sentenceEnd = SubtitlePunctuation.IsSentenceTerminator(normalized[index]);
+            var sentenceEnd = SubtitlePunctuation.IsSentenceTerminator(normalized, index);
             var commaBoundary = japanese && SubtitlePunctuation.IsComma(normalized[index]);
             if (!sentenceEnd && !commaBoundary) continue;
             while (index + 1 < normalized.Length &&
