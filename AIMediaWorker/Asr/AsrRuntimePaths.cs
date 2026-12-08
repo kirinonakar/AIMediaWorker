@@ -6,6 +6,10 @@ public static class AsrRuntimePaths
     public const string Transcribe2ModelFileName = "Cohere-Transcribe-2-Q8_0.gguf";
     public const string Transcribe2NanoModelFileName = "Cohere-Transcribe-2-Nano-Q8_0.gguf";
     public const string AlignerModelFileName = "qwen3-forced-aligner-0.6b-q8_0.gguf";
+    // Hy-MT3 1.8B Q8_0 is the translation chat LLM loaded by CrispASR's
+    // in-process chat API.
+    public const string TranslationModelFileName = "Hy-MT3-1.8B-Q8_0.gguf";
+    public const string TranslationModelDisplayName = "Hy-MT3 1.8B";
     public const string WorkerFolderName = "asr-worker";
 
     private static string _workerDirectory = DefaultWorkerDirectory;
@@ -23,6 +27,7 @@ public static class AsrRuntimePaths
     public static string FfmpegPath => Path.Combine(FfmpegDirectory, "ffmpeg.exe");
     public static string AsrModelPath => Path.Combine(ModelsDirectory, AsrModelFileName);
     public static string AlignerModelPath => Path.Combine(ModelsDirectory, AlignerModelFileName);
+    public static string TranslationModelPath => Path.Combine(ModelsDirectory, TranslationModelFileName);
 
     /// <summary>
     /// Resolves the configured asr-worker folder. Null, empty, or whitespace
@@ -89,4 +94,7 @@ public static class AsrRuntimePaths
 
     public static string GetModelsDirectory(string? anchorPath) =>
         Path.Combine(GetWorkerDirectory(anchorPath), "models");
+
+    public static string GetTranslationModelPath(string? anchorPath) =>
+        Path.Combine(GetModelsDirectory(anchorPath), TranslationModelFileName);
 }

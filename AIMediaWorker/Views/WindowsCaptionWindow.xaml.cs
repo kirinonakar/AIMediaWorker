@@ -41,6 +41,7 @@ public sealed partial class WindowsCaptionWindow : Window
     private CancellationTokenSource? _translationCancellation;
     private LlmService? _llm;
     private GeminiLiveCaptionController? _gemini;
+    private CrispAsrLiveCaptionController? _crispAsr;
     private string _geminiCommittedCaption = string.Empty;
     private string _geminiInterimCaption = string.Empty;
     private string _geminiTranslation = string.Empty;
@@ -189,6 +190,14 @@ public sealed partial class WindowsCaptionWindow : Window
                 SetStatus(L("WindowsCaptionStopped.Title"), L("WindowsCaptionStopped.Message"), InfoBarSeverity.Informational);
                 return;
             }
+            if (_crispAsr is not null)
+            {
+                CaptionButton.IsEnabled = false;
+                await StopCrispAsrCaptionsAsync();
+                CaptionButton.IsEnabled = true;
+                SetStatus(L("WindowsCaptionStopped.Title"), L("WindowsCaptionStopped.Message"), InfoBarSeverity.Informational);
+                return;
+            }
             if (_liveAsr.IsRunning)
             {
                 CaptionButton.IsEnabled = false;
@@ -204,6 +213,15 @@ public sealed partial class WindowsCaptionWindow : Window
                 // one Live API session, so the local ASR model is not needed.
                 CaptionButton.IsEnabled = false;
                 await StartGeminiCaptionsAsync();
+                CaptionButton.IsEnabled = true;
+                return;
+            }
+            if (_settings.Llm.LiveTranslate == LiveTranslateMode.CrispAsrLiveTranslate)
+            {
+                // CrispASR recognizes and translates the captured audio in one
+                // local pipeline; Hy-MT3 is installed beside the ASR models.
+                CaptionButton.IsEnabled = false;
+                await StartCrispAsrCaptionsAsync();
                 CaptionButton.IsEnabled = true;
                 return;
             }
@@ -346,6 +364,89 @@ public sealed partial class WindowsCaptionWindow : Window
         TranslationOnlyButton.IsEnabled = false;
     }
 
+    private async Task StartCrispAsrCaptionsAsync()
+    {
+        // CrispASR recognizes and translates the loopback audio locally, so no
+        // API key or text LLM is involved.
+        var options = CrispAsrLiveTranslateOptions.Create(_settings);
+        ClearCaptionHistory();
+        _geminiCommittedCaption = string.Empty;
+        _geminiInterimCaption = string.Empty;
+        _geminiTranslation = string.Empty;
+        _geminiTurnActive = false;
+        var controller = new CrispAsrLiveCaptionController();
+        controller.InputTranscriptionReceived += OnCrispAsrInputTranscription;
+        controller.OutputTranscriptionReceived += OnCrispAsrOutputTranscription;
+        controller.TurnCompleted += OnCrispAsrTurnCompleted;
+        controller.Failed += OnCrispAsrFailed;
+        _crispAsr = controller;
+        StatusBar.IsOpen = false;
+        try
+        {
+            await controller.StartLoopbackAsync(null, options);
+        }
+        catch
+        {
+            await StopCrispAsrCaptionsAsync();
+            throw;
+        }
+        CaptionButton.Content = L("WindowsCaptionStop.Content");
+        TranslateButton.IsEnabled = true;
+        TranslationOnlyButton.IsEnabled = true;
+    }
+
+    private async Task StopCrispAsrCaptionsAsync()
+    {
+        var controller = _crispAsr;
+        _crispAsr = null;
+        if (controller is not null)
+        {
+            controller.InputTranscriptionReceived -= OnCrispAsrInputTranscription;
+            controller.OutputTranscriptionReceived -= OnCrispAsrOutputTranscription;
+            controller.TurnCompleted -= OnCrispAsrTurnCompleted;
+            controller.Failed -= OnCrispAsrFailed;
+            try { await controller.StopAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "captions", "CAPTION_CRISPASR_STOP_ERROR", exception.Message, exception); }
+            try { await controller.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "captions", "CAPTION_CRISPASR_DISPOSE_ERROR", exception.Message, exception); }
+        }
+        _geminiTurnActive = false;
+        _geminiInterimCaption = string.Empty;
+        _translating = false;
+        _translationQueue.Clear();
+        _pendingCommittedSource = string.Empty;
+        _translationSourceContext = string.Empty;
+        CaptionButton.Content = L("WindowsCaptionStart.Content");
+        TranslateButton.IsChecked = false;
+        TranslateButton.IsEnabled = false;
+        TranslationOnlyButton.IsEnabled = false;
+    }
+
+    private void OnCrispAsrInputTranscription(object? sender, GeminiLiveTranscription transcription) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(sender, _crispAsr)) ApplyGeminiInputTranscription(transcription);
+        });
+
+    private void OnCrispAsrOutputTranscription(object? sender, GeminiLiveTranscription transcription) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(sender, _crispAsr)) ApplyGeminiOutputTranscription(transcription);
+        });
+
+    private void OnCrispAsrTurnCompleted(object? sender, EventArgs e) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!ReferenceEquals(sender, _crispAsr)) return;
+            _geminiTurnActive = false;
+        });
+
+    private void OnCrispAsrFailed(object? sender, Exception exception) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (ReferenceEquals(sender, _crispAsr)) SetStatus(L("WindowsCaptionErrorTitle"), exception.Message, InfoBarSeverity.Error);
+        });
+
     private void ApplyGeminiTranslationToggle()
     {
         _translationGeneration++;
@@ -466,7 +567,7 @@ public sealed partial class WindowsCaptionWindow : Window
 
     private void OnTranslateClick(object sender, RoutedEventArgs e)
     {
-        if (_settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate)
+        if (_settings.Llm.LiveTranslate is LiveTranslateMode.GeminiLiveTranslate or LiveTranslateMode.CrispAsrLiveTranslate)
         {
             ApplyGeminiTranslationToggle();
             return;
@@ -958,6 +1059,17 @@ public sealed partial class WindowsCaptionWindow : Window
             gemini.Disconnected -= OnGeminiDisconnected;
             try { await gemini.DisposeAsync(); }
             catch (Exception exception) { await AppLog.WriteAsync("error", "captions", "CAPTION_GEMINI_SHUTDOWN_ERROR", exception.Message, exception); }
+        }
+        var crispAsr = _crispAsr;
+        _crispAsr = null;
+        if (crispAsr is not null)
+        {
+            crispAsr.InputTranscriptionReceived -= OnCrispAsrInputTranscription;
+            crispAsr.OutputTranscriptionReceived -= OnCrispAsrOutputTranscription;
+            crispAsr.TurnCompleted -= OnCrispAsrTurnCompleted;
+            crispAsr.Failed -= OnCrispAsrFailed;
+            try { await crispAsr.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("error", "captions", "CAPTION_CRISPASR_SHUTDOWN_ERROR", exception.Message, exception); }
         }
         _translationCancellation?.Cancel();
         if (_translationTask is not null) { try { await _translationTask.ConfigureAwait(false); } catch { } }

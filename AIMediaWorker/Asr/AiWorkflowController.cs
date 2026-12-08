@@ -268,9 +268,9 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             _host.SetStatus(L("AutomaticSubtitlesOpenMedia"));
             return;
         }
-        // Playback keeps the local Qwen3 ASR model unless the live caption engine is
-        // Gemini 4 Live Translate, which streams the playing audio instead of
-        // transcribing the whole file up front.
+        // Playback transcribes the file ahead of the playhead unless Gemini 4 Live
+        // Translate is selected. The CrispASR translation engine keeps that fast
+        // file-based flow and only swaps the text translator for Hy-MT3.
         var liveTranslate = _host.Settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
         var liveGeneration = generate && liveTranslate;
         if (generate && !liveTranslate && !File.Exists(AsrRuntimePaths.CrispAsrDllPath))
@@ -413,7 +413,12 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         }
 
         var translationQueue = Channel.CreateUnbounded<SubtitleCue>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-        var translationTask = TranslateGeneratedCuesRealtimeAsync(translationQueue.Reader, document, track, token);
+        // The CrispASR engine keeps the fast file-based ASR flow and translates
+        // each generated cue with the in-process Hy-MT3 chat model instead of a
+        // cloud text LLM, so upcoming subtitles are ready ahead of playback.
+        var translationTask = UseCrispAsrTranslation
+            ? TranslateGeneratedCuesWithCrispAsrAsync(translationQueue.Reader, document, track, token)
+            : TranslateGeneratedCuesRealtimeAsync(translationQueue.Reader, document, track, token);
         var translatedCountResult = 0;
         var segmentation = settings.Subtitle.Segmentation;
         var options = new AsrSegmentationOptions(segmentation.MinimumCueSeconds, segmentation.MaximumCueSeconds,
@@ -494,7 +499,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     private async Task<bool> GenerateLiveSubtitlesAsync(string source, long startMicroseconds,
         CancellationToken token, bool preserveExisting)
     {
-        // Live captions run only when a Google API key and FFmpeg are available;
+        // Gemini live captions run only when a Google API key and FFmpeg are available;
         // neither the local Qwen3 model nor a text LLM is needed.
         var apiKey = new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret;
         if (string.IsNullOrWhiteSpace(apiKey))
@@ -582,6 +587,8 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         return controller.ReachedEnd;
     }
 
+
+
     private async Task<int> TranslateGeneratedCuesRealtimeAsync(
         ChannelReader<SubtitleCue> reader, SubtitleDocument targetDocument, SubtitleTrack track,
         CancellationToken cancellationToken)
@@ -648,8 +655,51 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         finally { disposable?.Dispose(); }
     }
 
+    /// <summary>
+    /// Translates each generated cue with the in-process Hy-MT3 chat model as
+    /// soon as the file-based ASR produces it. Keeping the file-based ASR means
+    /// the whole transcript is generated ahead of the playhead; only the text
+    /// translator changes, so upcoming subtitles are ready quickly.
+    /// </summary>
+    private async Task<int> TranslateGeneratedCuesWithCrispAsrAsync(
+        ChannelReader<SubtitleCue> reader, SubtitleDocument targetDocument, SubtitleTrack track,
+        CancellationToken cancellationToken)
+    {
+        CrispAsrChatTranslator? translator = null;
+        var translatedCount = 0;
+        try
+        {
+            await foreach (var cue in reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (!TranslateEnabled) continue;
+                // Load Hy-MT3 lazily so generating subtitles without translation
+                // never touches the translation model.
+                translator ??= OpenCrispAsrTranslator();
+                var translated = await translator.TranslateAsync(cue.Text, cancellationToken).ConfigureAwait(false);
+                if (translated.Length == 0) continue;
+                translatedCount++;
+                var batch = new TranslationBatch(
+                    new Dictionary<Guid, string> { [cue.Id] = translated },
+                    translatedCount, Math.Max(translatedCount, track.Cues.Count));
+                await ApplyTranslationBatchAsync(targetDocument, batch,
+                    new Dictionary<Guid, SubtitleCue> { [cue.Id] = cue }, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (translator is not null) await translator.DisposeAsync().ConfigureAwait(false);
+        }
+        await AppLog.WriteAsync("info", "translation", "TRANSLATION_BATCH_COMPLETED",
+            $"Hy-MT3 translated {translatedCount} generated cues.");
+        return translatedCount;
+    }
+
     private async Task<bool> TranslateSubtitlesAsync(long startMicroseconds, CancellationToken cancellationToken, bool includeAllMissing)
     {
+        // The CrispASR engine translates through the in-process Hy-MT3 chat
+        // session instead of the configured text LLM provider.
+        if (UseCrispAsrTranslation)
+            return await TranslateSubtitlesWithCrispAsrAsync(startMicroseconds, cancellationToken, includeAllMissing);
         var targetDocument = _host.Document;
         var track = targetDocument.ActiveTrack;
         if (track is null || track.Cues.Count == 0)
@@ -700,6 +750,67 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             _host.SetStatus(F("StatusTranslated", translated.Count));
         await AppLog.WriteAsync("info", "translation", "TRANSLATION_COMPLETED",
             $"Translated {translated.Count} cues from {startMicroseconds} microseconds using {_host.Settings.Llm.Provider}.");
+        return cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+    }
+
+    /// <summary>
+    /// Translates existing cues with the in-process Hy-MT3 chat model. Used when
+    /// the CrispASR translation engine is selected, so no text LLM provider or
+    /// API key is required.
+    /// </summary>
+    private async Task<bool> TranslateSubtitlesWithCrispAsrAsync(long startMicroseconds,
+        CancellationToken cancellationToken, bool includeAllMissing)
+    {
+        var targetDocument = _host.Document;
+        var track = targetDocument.ActiveTrack;
+        if (track is null || track.Cues.Count == 0)
+        {
+            _host.SetStatus(L("LoadSubtitlesFirst"));
+            return false;
+        }
+        var cues = track.Cues
+            .Where(cue => string.IsNullOrWhiteSpace(cue.TranslatedText) &&
+                          (includeAllMissing || cue.EndMicroseconds > startMicroseconds))
+            .OrderBy(cue => cue.StartMicroseconds)
+            .ToArray();
+        _host.SetSubtitleDisplayMode(SubtitleDisplayMode.Translation, refreshOverlay: false);
+        if (cues.Length == 0)
+        {
+            _host.ScheduleSubtitleOverlaySync(force: true);
+            var existingCount = track.Cues.Count(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+            if (track.Cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText)))
+                _combinedProgress.CompleteTranslation(existingCount, track.Cues.Count);
+            else if (!_combinedProgress.UpdateTranslation(existingCount, track.Cues.Count))
+                _host.SetStatus(F("StatusTranslated", 0));
+            return track.Cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+        }
+
+        _host.EnableGeneratedSubtitleOverlay();
+        var translatedBefore = track.Cues.Count(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+        SetTranslationProgressStatus(translatedBefore, track.Cues.Count);
+        await using var translator = OpenCrispAsrTranslator();
+        var translated = 0;
+        foreach (var cue in cues)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var text = await translator.TranslateAsync(cue.Text, cancellationToken).ConfigureAwait(false);
+            if (text.Length == 0) continue;
+            translated++;
+            var batch = new TranslationBatch(
+                new Dictionary<Guid, string> { [cue.Id] = text },
+                translatedBefore + translated, track.Cues.Count);
+            await ApplyTranslationBatchAsync(targetDocument, batch,
+                new Dictionary<Guid, SubtitleCue> { [cue.Id] = cue }, cancellationToken).ConfigureAwait(false);
+        }
+        if (!ReferenceEquals(_host.Document, targetDocument)) return false;
+        _host.ScheduleSubtitleOverlaySync(force: true);
+        var translatedCount = track.Cues.Count(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
+        if (cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText)))
+            _combinedProgress.CompleteTranslation(translatedCount, track.Cues.Count);
+        else if (!_combinedProgress.UpdateTranslation(translatedCount, track.Cues.Count))
+            _host.SetStatus(F("StatusTranslated", translated));
+        await AppLog.WriteAsync("info", "translation", "TRANSLATION_COMPLETED",
+            $"Translated {translated} cues from {startMicroseconds} microseconds using Hy-MT3.");
         return cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
     }
 
@@ -882,6 +993,17 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         ReferenceEquals(_host.Document, retry.Document) &&
         (retry.Kind != AiRetryOperationKind.SubtitlePipeline ||
          string.Equals(_playback.CurrentSource, retry.Source, StringComparison.OrdinalIgnoreCase));
+
+    private bool UseCrispAsrTranslation =>
+        _host.Settings.Llm.LiveTranslate == LiveTranslateMode.CrispAsrLiveTranslate;
+
+    private CrispAsrChatTranslator OpenCrispAsrTranslator()
+    {
+        // Validate the runtime and both GGUF files before the native chat
+        // session is opened, so missing components surface as a clear error.
+        var options = CrispAsrLiveTranslateOptions.Create(_host.Settings);
+        return CrispAsrChatTranslator.Open(options.RuntimeDirectory, options.TranslationModelPath, options.TargetLanguage);
+    }
 
     private ILlmProvider CreateLlmProvider() =>
         new LlmProviderFactory(new WindowsCredentialService()).Create(_host.Settings.Llm.Provider);

@@ -36,6 +36,16 @@ public static class LiveTranslateLanguages
         "auto", "automatic", "default", "none", "any"
     };
 
+    private static readonly Dictionary<string, string> EnglishNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["en"] = "English", ["ko"] = "Korean", ["ja"] = "Japanese", ["zh"] = "Chinese",
+        ["zh-tw"] = "Traditional Chinese", ["yue"] = "Cantonese", ["es"] = "Spanish",
+        ["fr"] = "French", ["de"] = "German", ["it"] = "Italian", ["pt"] = "Portuguese",
+        ["ru"] = "Russian", ["hi"] = "Hindi", ["th"] = "Thai", ["vi"] = "Vietnamese",
+        ["id"] = "Indonesian", ["ar"] = "Arabic", ["tr"] = "Turkish", ["nl"] = "Dutch",
+        ["pl"] = "Polish", ["uk"] = "Ukrainian"
+    };
+
     public static bool TryResolve(string? value, out string code)
     {
         code = string.Empty;
@@ -49,6 +59,14 @@ public static class LiveTranslateLanguages
 
     public static string Resolve(string? value, string fallback = "en") =>
         TryResolve(value, out var code) ? code : fallback;
+
+    /// <summary>English language name for an instruction-style translation prompt.</summary>
+    public static string ToEnglishName(string? value)
+    {
+        var text = Normalize(value);
+        if (EnglishNames.TryGetValue(text, out var name)) return name;
+        return string.IsNullOrWhiteSpace(value) ? "English" : value.Trim();
+    }
 
     private static string Normalize(string? value)
     {

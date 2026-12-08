@@ -26,6 +26,7 @@ public sealed partial class CameraWindow : Window
     private readonly AudioCaptureService _audio = new();
     private readonly LiveAsrController _liveAsr;
     private GeminiLiveCaptionController? _gemini;
+    private CrispAsrLiveCaptionController? _crispAsr;
     private string _geminiTranslation = string.Empty;
     private bool _geminiTurnActive;
     private readonly DispatcherQueueTimer _recordingTimer;
@@ -257,6 +258,13 @@ public sealed partial class CameraWindow : Window
                 CaptionButton.IsEnabled = true;
                 return;
             }
+            if (_crispAsr is not null)
+            {
+                CaptionButton.IsEnabled = false;
+                await StopCrispAsrCaptionsAsync();
+                CaptionButton.IsEnabled = true;
+                return;
+            }
             if (_liveAsr.IsRunning)
             {
                 CaptionButton.IsEnabled = false; await _liveAsr.StopAsync(); CaptionButton.Content = L("StartCaptionsText"); CaptionButton.IsEnabled = true; return;
@@ -265,6 +273,15 @@ public sealed partial class CameraWindow : Window
             {
                 CaptionButton.IsEnabled = false;
                 await StartGeminiCaptionsAsync();
+                CaptionButton.IsEnabled = true;
+                return;
+            }
+            if (_settings.Llm.LiveTranslate == LiveTranslateMode.CrispAsrLiveTranslate)
+            {
+                // CrispASR recognizes the microphone audio and translates each
+                // committed sentence with the installed Hy-MT3 model.
+                CaptionButton.IsEnabled = false;
+                await StartCrispAsrCaptionsAsync();
                 CaptionButton.IsEnabled = true;
                 return;
             }
@@ -382,6 +399,91 @@ public sealed partial class CameraWindow : Window
         CaptionTranslationText.Visibility = Visibility.Collapsed;
         CaptionButton.Content = L("StartCaptionsText");
     }
+
+    private async Task StartCrispAsrCaptionsAsync()
+    {
+        // CrispASR recognizes the microphone audio and translates each committed
+        // sentence locally with the installed Hy-MT3 model.
+        var language = (LanguageCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
+        var options = CrispAsrLiveTranslateOptions.Create(_settings) with { SourceLanguage = language };
+        var controller = new CrispAsrLiveCaptionController();
+        controller.InputTranscriptionReceived += OnCrispAsrInput;
+        controller.OutputTranscriptionReceived += OnCrispAsrOutput;
+        controller.TurnCompleted += OnCrispAsrTurnCompleted;
+        controller.Failed += OnCrispAsrFailed;
+        _crispAsr = controller;
+        _geminiTranslation = string.Empty;
+        _geminiTurnActive = false;
+        CaptionTranslationText.Text = string.Empty;
+        CaptionTranslationText.Visibility = Visibility.Collapsed;
+        try
+        {
+            await controller.StartAsync((MicrophoneCombo.SelectedItem as CaptureDevice)?.Id, options);
+        }
+        catch
+        {
+            await StopCrispAsrCaptionsAsync();
+            throw;
+        }
+        CaptionButton.Content = L("StopCaptionsText");
+        SetStatus(L("LiveCaptionsTitle"), L("ListeningMessage"), InfoBarSeverity.Success);
+    }
+
+    private async Task StopCrispAsrCaptionsAsync()
+    {
+        var controller = _crispAsr;
+        _crispAsr = null;
+        if (controller is not null)
+        {
+            controller.InputTranscriptionReceived -= OnCrispAsrInput;
+            controller.OutputTranscriptionReceived -= OnCrispAsrOutput;
+            controller.TurnCompleted -= OnCrispAsrTurnCompleted;
+            controller.Failed -= OnCrispAsrFailed;
+            try { await controller.StopAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "camera", "CAMERA_CRISPASR_STOP_ERROR", exception.Message, exception); }
+            try { await controller.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("warning", "camera", "CAMERA_CRISPASR_DISPOSE_ERROR", exception.Message, exception); }
+        }
+        _geminiTranslation = string.Empty;
+        _geminiTurnActive = false;
+        CaptionTranslationText.Text = string.Empty;
+        CaptionTranslationText.Visibility = Visibility.Collapsed;
+        CaptionButton.Content = L("StartCaptionsText");
+    }
+
+    private void OnCrispAsrInput(object? sender, GeminiLiveTranscription transcription) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!ReferenceEquals(sender, _crispAsr)) return;
+        CaptionBackground.Visibility = Visibility.Visible;
+        CaptionText.Text = transcription.Text;
+        CaptionText.Opacity = transcription.IsInterim ? 0.72 : 1;
+    });
+
+    private void OnCrispAsrOutput(object? sender, GeminiLiveTranscription transcription) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!ReferenceEquals(sender, _crispAsr)) return;
+        var text = Normalize(transcription.Text);
+        if (text.Length == 0) return;
+        if (!_geminiTurnActive)
+        {
+            _geminiTurnActive = true;
+            _geminiTranslation = string.Empty;
+        }
+        _geminiTranslation = Append(_geminiTranslation, text);
+        CaptionTranslationText.Text = _geminiTranslation;
+        CaptionTranslationText.Visibility = Visibility.Visible;
+        if (transcription.Finished) _geminiTurnActive = false;
+    });
+
+    private void OnCrispAsrTurnCompleted(object? sender, EventArgs e) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (ReferenceEquals(sender, _crispAsr)) _geminiTurnActive = false;
+    });
+
+    private void OnCrispAsrFailed(object? sender, Exception exception) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (ReferenceEquals(sender, _crispAsr)) SetStatus(L("LiveAsrErrorTitle"), exception.Message, InfoBarSeverity.Error);
+    });
 
     private void OnGeminiInput(object? sender, GeminiLiveTranscription transcription) => DispatcherQueue.TryEnqueue(() =>
     {
@@ -539,6 +641,17 @@ public sealed partial class CameraWindow : Window
             gemini.Disconnected -= OnGeminiDisconnected;
             try { await gemini.DisposeAsync(); }
             catch (Exception exception) { await AppLog.WriteAsync("error", "camera", "CAMERA_GEMINI_SHUTDOWN_ERROR", exception.Message, exception); }
+        }
+        var crispAsr = _crispAsr;
+        _crispAsr = null;
+        if (crispAsr is not null)
+        {
+            crispAsr.InputTranscriptionReceived -= OnCrispAsrInput;
+            crispAsr.OutputTranscriptionReceived -= OnCrispAsrOutput;
+            crispAsr.TurnCompleted -= OnCrispAsrTurnCompleted;
+            crispAsr.Failed -= OnCrispAsrFailed;
+            try { await crispAsr.DisposeAsync(); }
+            catch (Exception exception) { await AppLog.WriteAsync("error", "camera", "CAMERA_CRISPASR_SHUTDOWN_ERROR", exception.Message, exception); }
         }
         try
         {

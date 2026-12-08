@@ -41,7 +41,7 @@ public sealed partial class SettingsWindow : Window
     public Array HdrOutputModes { get; } = Enum.GetValues<HdrOutputMode>();
     public Array RtxModes { get; } = Enum.GetValues<RtxVideoSuperResolutionMode>();
     public IReadOnlyList<string> ToolbarIconSizeOptions { get; } = Array.AsReadOnly<string>([L("ToolbarIconSizeDefault"), L("ToolbarIconSizeLarge")]);
-    public IReadOnlyList<string> LiveCaptionEngines { get; } = Array.AsReadOnly<string>([L("LiveCaptionEngineLocalOption"), L("LiveCaptionEngineGeminiOption")]);
+    public IReadOnlyList<string> LiveCaptionEngines { get; } = Array.AsReadOnly<string>([L("LiveCaptionEngineLocalOption"), L("LiveCaptionEngineCrispAsrOption"), L("LiveCaptionEngineGeminiOption")]);
     public Array AsrDevices { get; } = new[] { AsrDevice.Auto, AsrDevice.Cpu };
     public Array Precisions { get; } = new[] { AsrPrecision.Auto };
     public IReadOnlyList<AsrModelDefinition> AsrModels { get; } = AsrModelCatalog.Models;
@@ -259,7 +259,12 @@ public sealed partial class SettingsWindow : Window
         SubtitleFontButton.Content = _settings.Subtitle.FontFamily; SubtitleSizeBox.Value = _settings.Subtitle.FontSize; CueDurationBox.Value = _settings.Subtitle.Segmentation.MaximumCueSeconds; SetColorPicker(SubtitleColorPicker, SubtitleColorPreview, SubtitleColorValue, _settings.Subtitle.Color, Color.FromArgb(255, 255, 255, 255)); SetColorPicker(SubtitleBackgroundPicker, SubtitleBackgroundPreview, SubtitleBackgroundValue, _settings.Subtitle.Background, Color.FromArgb(128, 0, 0, 0)); OutlineBox.Value = _settings.Subtitle.Outline; BottomMarginBox.Value = _settings.Subtitle.BottomMargin; EncodingBox.Text = _settings.Subtitle.Encoding; MinCueDurationBox.Value = _settings.Subtitle.Segmentation.MinimumCueSeconds; MaxLinesBox.Value = _settings.Subtitle.Segmentation.MaximumLines; TargetCharsBox.Value = _settings.Subtitle.Segmentation.TargetCharactersPerLine; SilenceSplitBox.Value = _settings.Subtitle.Segmentation.SilenceSplitSeconds; MaximumCpsBox.Value = _settings.Subtitle.Segmentation.MaximumCharactersPerSecond;
         AsrModelCombo.SelectedItem = AsrModelCatalog.Resolve(_settings.Asr.ModelId); AlignerBox.Text = AsrSettings.DefaultAlignerId; AsrWorkerFolderBox.Text = _settings.Asr.WorkerDirectory ?? string.Empty; CrispAsrRuntimeBox.Text = _settings.Asr.CrispAsrRuntimeDirectory; AsrModelFolderBox.Text = AsrRuntimePaths.WorkerDirectory; AsrDeviceCombo.SelectedItem = _settings.Asr.Device; PrecisionCombo.SelectedItem = _settings.Asr.Precision; VadCheck.IsChecked = _settings.Asr.UseVad; AsrLanguageBox.Text = _settings.Asr.Language; ChunkDurationBox.Value = _settings.Asr.ChunkDurationSeconds;
         NetworkTimeoutBox.Value = _settings.Network.TimeoutSeconds; ProxyBox.Text = _settings.Network.Proxy ?? string.Empty; CaptureFolderBox.Text = _settings.Capture.CaptureFolder ?? string.Empty; CameraIdBox.Text = _settings.Capture.CameraDeviceId ?? string.Empty; MicrophoneIdBox.Text = _settings.Capture.MicrophoneDeviceId ?? string.Empty; CaptureWidthBox.Value = _settings.Capture.Width; CaptureHeightBox.Value = _settings.Capture.Height; CaptureFpsBox.Value = _settings.Capture.FrameRate; SetColorPicker(CaptionTextColorPicker, CaptionTextColorPreview, CaptionTextColorValue, _settings.Capture.CaptionTextColor, Color.FromArgb(255, 255, 255, 255)); SetColorPicker(CaptionBackgroundPicker, CaptionBackgroundPreview, CaptionBackgroundValue, _settings.Capture.CaptionBackgroundColor, Color.FromArgb(160, 0, 0, 0)); CaptionSizeBox.Value = _settings.Capture.CaptionFontSize; CaptionPositionCombo.SelectedItem = _settings.Capture.CaptionPosition; CaptionLinesBox.Value = _settings.Capture.CaptionMaximumLines;
-        ProviderCombo.SelectedItem = _settings.Llm.Provider.Equals("Unsloth", StringComparison.OrdinalIgnoreCase) ? "Unsloth Desktop" : _settings.Llm.Provider; ModelBox.Text = _settings.Llm.Model ?? string.Empty; ThinkingCombo.SelectedItem = _settings.Llm.ThinkingLevel; TranslationLanguageBox.Text = _settings.Llm.TranslationLanguage; LiveCaptionEngineCombo.SelectedIndex = _settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate ? 1 : 0; GeminiLiveModelBox.Text = _settings.Llm.GeminiLiveModel;
+        ProviderCombo.SelectedItem = _settings.Llm.Provider.Equals("Unsloth", StringComparison.OrdinalIgnoreCase) ? "Unsloth Desktop" : _settings.Llm.Provider; ModelBox.Text = _settings.Llm.Model ?? string.Empty; ThinkingCombo.SelectedItem = _settings.Llm.ThinkingLevel; TranslationLanguageBox.Text = _settings.Llm.TranslationLanguage; LiveCaptionEngineCombo.SelectedIndex = _settings.Llm.LiveTranslate switch
+        {
+            LiveTranslateMode.GeminiLiveTranslate => 2,
+            LiveTranslateMode.CrispAsrLiveTranslate => 1,
+            _ => 0
+        }; GeminiLiveModelBox.Text = _settings.Llm.GeminiLiveModel;
         var rtx = new GraphicsCapabilityService().DetectRtxVideoSuperResolution();
         RtxStatusText.Text = rtx.Status;
         if (!rtx.IsSupported) { RtxCombo.SelectedItem = RtxVideoSuperResolutionMode.Off; RtxCombo.IsEnabled = false; }
@@ -566,6 +571,11 @@ public sealed partial class SettingsWindow : Window
             AsrModelStateText.Text = File.Exists(modelPath) && new FileInfo(modelPath).Length > 0
                 ? F("AsrModelInstalledText", model.DisplayName)
                 : F("AsrModelNotInstalledText", model.DisplayName);
+
+            var translationModelPath = Path.Combine(workerDirectory, "models", AsrRuntimePaths.TranslationModelFileName);
+            AsrTranslationModelStateText.Text = File.Exists(translationModelPath) && new FileInfo(translationModelPath).Length > 0
+                ? F("AsrTranslationModelInstalledText", AsrRuntimePaths.TranslationModelDisplayName)
+                : F("AsrTranslationModelNotInstalledText", AsrRuntimePaths.TranslationModelDisplayName);
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException
             or System.Security.SecurityException or IOException or UnauthorizedAccessException)
@@ -604,8 +614,8 @@ public sealed partial class SettingsWindow : Window
                 "requirements" => F("AsrInstallRequirementsMessage", update.Message),
                 "requirements-skipped" => F("AsrInstallRequirementsSkippedMessage", update.Message),
                 "requirements-complete" => L("AsrInstallRequirementsCompleteMessage"),
-                "asr-skipped" or "aligner-skipped" => F("AsrInstallModelSkippedMessage", update.Message),
-                "asr" or "aligner" => F("AsrInstallModelMessage", update.Message, detail),
+                "asr-skipped" or "aligner-skipped" or "translation-skipped" => F("AsrInstallModelSkippedMessage", update.Message),
+                "asr" or "aligner" or "translation" => F("AsrInstallModelMessage", update.Message, detail),
                 "complete" => L("AsrInstallCompleteMessage"),
                 _ => detail
             };
@@ -669,7 +679,12 @@ public sealed partial class SettingsWindow : Window
             _settings.Subtitle.FontFamily = SubtitleFontButton.Content?.ToString() ?? SubtitleSettings.DefaultFontFamily; _settings.Subtitle.FontSize = SubtitleSizeBox.Value; _settings.Subtitle.Segmentation.MaximumCueSeconds = CueDurationBox.Value; _settings.Subtitle.Color = FormatColor(SubtitleColorPicker.Color); _settings.Subtitle.Background = FormatColor(SubtitleBackgroundPicker.Color); _settings.Subtitle.Outline = OutlineBox.Value; _settings.Subtitle.BottomMargin = (int)BottomMarginBox.Value; _settings.Subtitle.Encoding = EncodingBox.Text; _settings.Subtitle.Segmentation.MinimumCueSeconds = MinCueDurationBox.Value; _settings.Subtitle.Segmentation.MaximumLines = (int)MaxLinesBox.Value; _settings.Subtitle.Segmentation.TargetCharactersPerLine = (int)TargetCharsBox.Value; _settings.Subtitle.Segmentation.SilenceSplitSeconds = SilenceSplitBox.Value; _settings.Subtitle.Segmentation.MaximumCharactersPerSecond = MaximumCpsBox.Value;
             _settings.Asr.ModelId = SelectedAsrModel.Id; _settings.Asr.ModelPath = SelectedAsrModel.FileName; _settings.Asr.AlignerPath = AsrSettings.DefaultAlignerId; AsrRuntimePaths.SetWorkerDirectory(ResolveAsrWorkerDirectory(AsrWorkerFolderBox.Text)); _settings.Asr.WorkerDirectory = EmptyToNull(AsrWorkerFolderBox.Text); _settings.Asr.CrispAsrRuntimeDirectory = AsrRuntimePaths.CrispAsrRuntimeDirectory; _settings.Asr.Device = (AsrDevice)(AsrDeviceCombo.SelectedItem ?? AsrDevice.Auto); _settings.Asr.Precision = (AsrPrecision)(PrecisionCombo.SelectedItem ?? AsrPrecision.Auto); _settings.Asr.UseVad = VadCheck.IsChecked == true; _settings.Asr.Language = AsrLanguageBox.Text.Trim(); _settings.Asr.ChunkDurationSeconds = ChunkDurationBox.Value;
             _settings.Network.TimeoutSeconds = (int)NetworkTimeoutBox.Value; _settings.Network.Proxy = EmptyToNull(ProxyBox.Text); _settings.Capture.CaptureFolder = EmptyToNull(CaptureFolderBox.Text); _settings.Capture.CameraDeviceId = EmptyToNull(CameraIdBox.Text); _settings.Capture.MicrophoneDeviceId = EmptyToNull(MicrophoneIdBox.Text); _settings.Capture.Width = (int)CaptureWidthBox.Value; _settings.Capture.Height = (int)CaptureHeightBox.Value; _settings.Capture.FrameRate = (int)CaptureFpsBox.Value; _settings.Capture.CaptionFontSize = CaptionSizeBox.Value; _settings.Capture.CaptionTextColor = FormatColor(CaptionTextColorPicker.Color); _settings.Capture.CaptionBackgroundColor = FormatColor(CaptionBackgroundPicker.Color); _settings.Capture.CaptionPosition = CaptionPositionCombo.SelectedItem?.ToString() ?? "Bottom"; _settings.Capture.CaptionMaximumLines = (int)CaptionLinesBox.Value;
-            _settings.Llm.Provider = ProviderCombo.SelectedItem?.ToString() ?? "Unsloth Desktop"; _settings.Llm.Model = EmptyToNull(ModelBox.Text); _settings.Llm.ThinkingLevel = (ThinkingLevel)(ThinkingCombo.SelectedItem ?? ThinkingLevel.Default); _settings.Llm.TranslationLanguage = TranslationLanguageBox.Text.Trim(); _settings.Llm.LiveTranslate = LiveCaptionEngineCombo.SelectedIndex == 1 ? LiveTranslateMode.GeminiLiveTranslate : LiveTranslateMode.LocalLlm; _settings.Llm.GeminiLiveModel = string.IsNullOrWhiteSpace(GeminiLiveModelBox.Text) ? LlmSettings.DefaultGeminiLiveModel : GeminiLiveModelBox.Text.Trim();
+            _settings.Llm.Provider = ProviderCombo.SelectedItem?.ToString() ?? "Unsloth Desktop"; _settings.Llm.Model = EmptyToNull(ModelBox.Text); _settings.Llm.ThinkingLevel = (ThinkingLevel)(ThinkingCombo.SelectedItem ?? ThinkingLevel.Default); _settings.Llm.TranslationLanguage = TranslationLanguageBox.Text.Trim(); _settings.Llm.LiveTranslate = LiveCaptionEngineCombo.SelectedIndex switch
+            {
+                2 => LiveTranslateMode.GeminiLiveTranslate,
+                1 => LiveTranslateMode.CrispAsrLiveTranslate,
+                _ => LiveTranslateMode.LocalLlm
+            }; _settings.Llm.GeminiLiveModel = string.IsNullOrWhiteSpace(GeminiLiveModelBox.Text) ? LlmSettings.DefaultGeminiLiveModel : GeminiLiveModelBox.Text.Trim();
             if (!string.IsNullOrEmpty(ApiKeyBox.Password)) _credentials.Save(CredentialIdentifier.ForLlm(_settings.Llm.Provider), _settings.Llm.Provider, ApiKeyBox.Password);
             await _service.SaveAsync(_settings);
             SettingsSaved?.Invoke(this, _settings);

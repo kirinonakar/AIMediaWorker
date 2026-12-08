@@ -133,7 +133,7 @@
   <data name="FileAssociationsSelectionRequiredMessage"><value>Select at least one extension.</value></data>
   <data name="DefaultAppsOpenFailedMessage"><value>Windows Default apps settings could not be opened.</value></data>
   <data name="AsrInstallationHeading.Text"><value>ASR installation</value></data>
-  <data name="AsrInstallationDescription.Text"><value>Installs the CrispASR native runtime and the ASR model selected above into the asr-worker folder below. FFmpeg is installed into the same folder unless it is already available on PATH, which takes priority. Existing components are skipped.</value></data>
+  <data name="AsrInstallationDescription.Text"><value>Installs the CrispASR native runtime, the ASR model selected above, and the Hy-MT3 1.8B translation model into the asr-worker folder below. FFmpeg is installed into the same folder unless it is already available on PATH, which takes priority. Existing components are skipped.</value></data>
   <data name="AsrWorkerFolderSetting.Text"><value>asr-worker folder</value></data>
   <data name="AsrWorkerFolderInput.PlaceholderText"><value>Empty uses the asr-worker folder beside the executable</value></data>
   <data name="BrowseAsrWorkerFolderButton.Content"><value>Browse…</value></data>
@@ -162,6 +162,8 @@
   <data name="AsrRuntimeVersionUnknownText"><value>The installed CrispASR version could not be determined. Version {0} is available.</value></data>
   <data name="AsrModelInstalledText"><value>{0} is installed.</value></data>
   <data name="AsrModelNotInstalledText"><value>{0} is not installed. Choose Install to download it.</value></data>
+  <data name="AsrTranslationModelInstalledText"><value>{0} translation model is installed.</value></data>
+  <data name="AsrTranslationModelNotInstalledText"><value>{0} translation model is not installed. Choose Install to download it.</value></data>
   <data name="UpgradeAsrButton.Content"><value>Upgrade</value></data>
   <data name="AsrUpgradeStartingMessage"><value>Preparing the CrispASR runtime upgrade…</value></data>
   <data name="AsrUpgradeRuntimeMessage"><value>Upgrading the CrispASR runtime: {0}</value></data>
@@ -260,7 +262,13 @@ Trust this certificate and connect?</value></data>
   <data name="WebDavConnectionCancelled"><value>The WebDAV connection was cancelled.</value></data>
   <data name="LiveCaptionEngineSetting.Text"><value>Live caption engine</value></data>
   <data name="LiveCaptionEngineLocalOption"><value>Local ASR + LLM translation</value></data>
+  <data name="LiveCaptionEngineCrispAsrOption"><value>CrispASR + Hy-MT3 translation</value></data>
   <data name="LiveCaptionEngineGeminiOption"><value>Gemini 4 Live Translate</value></data>
+  <data name="CrispAsrLiveDescription.Text"><value>CrispASR translation generates video and batch subtitles with the local ASR model as fast as the file can be processed and translates them with the local Hy-MT3 1.8B Q8_0 model through the CrispASR DLL chat API, so upcoming cues are ready ahead of playback. Windows and camera captions translate live. No text LLM, API key, or separate process is needed, and Install downloads Hy-MT3 into the asr-worker folder.</value></data>
+  <data name="CrispAsrLiveRuntimeMissingMessage"><value>The CrispASR runtime (crispasr.dll) was not found. Install or upgrade CrispASR in Settings → ASR installation.</value></data>
+  <data name="CrispAsrLiveModelMissingMessage"><value>The selected ASR model was not found. Install it in Settings → ASR installation.</value></data>
+  <data name="CrispAsrLiveTranslationModelMissingMessage"><value>The Hy-MT3 translation model was not found. Install it in Settings → ASR installation.</value></data>
+  <data name="StatusCrispAsrLiveStreaming"><value>Streaming live translation with CrispASR and Hy-MT3.</value></data>
   <data name="GeminiLiveModelSetting.Text"><value>Gemini Live model</value></data>
   <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate is used for Windows captions, camera live captions, and video playback. During playback it streams audio at the playback pace to one Live API session, so captions appear live and are recorded as they arrive, using the Google provider API key. Batch subtitle generation always uses the local Qwen3 ASR model.</value></data>
   <data name="GeminiLiveApiKeyMissingTitle"><value>Google API key required</value></data>

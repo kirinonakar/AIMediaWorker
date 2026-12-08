@@ -152,14 +152,34 @@ public sealed partial class BatchSubtitleWindow : Window
         try
         {
             var settings = await SettingsService.CreateDefault().LoadAsync(token);
-            // Batch jobs always use the local Qwen3 ASR model and the text LLM, even when
-            // Gemini 4 Live Translate is selected for live captions.
-            TranslationText.Text = F("BatchTranslationSettings", settings.Llm.Provider, settings.Llm.Model ?? "—", settings.Llm.TranslationLanguage);
-            if (translate && string.IsNullOrWhiteSpace(settings.Llm.Model)) throw new InvalidOperationException(L("LlmModelMissingMessage"));
-            var provider = translate ? new LlmProviderFactory(new WindowsCredentialService()).Create(settings.Llm.Provider) : null;
-            using var disposable = provider as IDisposable;
-            var translator = provider is null ? null : new LlmService(provider, settings.Llm.Model!, settings.Llm.ThinkingLevel);
-            await using var engine = new AsrWorkerClient();
+            // Batch jobs generate subtitles with the local ASR model. Translation
+            // uses the in-process Hy-MT3 when the CrispASR mode is selected,
+            // otherwise the configured text LLM.
+            var crispAsr = settings.Llm.LiveTranslate == LiveTranslateMode.CrispAsrLiveTranslate;
+            TranslationText.Text = crispAsr
+                ? F("BatchTranslationSettings", "CrispASR", AsrRuntimePaths.TranslationModelDisplayName, settings.Llm.TranslationLanguage)
+                : F("BatchTranslationSettings", settings.Llm.Provider, settings.Llm.Model ?? "—", settings.Llm.TranslationLanguage);
+            ISubtitleBatchTranslator? translator = null;
+            ILlmProvider? provider = null;
+            CrispAsrCueTranslator? crispTranslator = null;
+            try
+            {
+                if (translate)
+                {
+                    if (crispAsr)
+                    {
+                        // Hy-MT3 runs in-process through the CrispASR DLL chat API.
+                        crispTranslator = CrispAsrCueTranslator.Open(settings);
+                        translator = crispTranslator;
+                    }
+                    else
+                    {
+                        if (string.IsNullOrWhiteSpace(settings.Llm.Model)) throw new InvalidOperationException(L("LlmModelMissingMessage"));
+                        provider = new LlmProviderFactory(new WindowsCredentialService()).Create(settings.Llm.Provider);
+                        translator = new LlmService(provider, settings.Llm.Model!, settings.Llm.ThinkingLevel);
+                    }
+                }
+                await using var engine = new AsrWorkerClient();
             var progress = new InlineProgress<BatchSubtitleUpdate>(update => DispatcherQueue.TryEnqueue(() =>
             {
                 if (update.Path is null)
@@ -180,9 +200,15 @@ public sealed partial class BatchSubtitleWindow : Window
                 Progress.IsIndeterminate = false;
                 Progress.Value = 100d * finished / pending.Length;
             }));
-            await new BatchSubtitleService(engine, translator).RunAsync(pending.Select(file => file.Path).ToArray(), settings, progress, token, translate);
-            // All progress callbacks are queued before this continuation on the UI dispatcher.
-            StatusText.Text = F("BatchFinished", pending.Length - failed, failed);
+                await new BatchSubtitleService(engine, translator).RunAsync(pending.Select(file => file.Path).ToArray(), settings, progress, token, translate);
+                // All progress callbacks are queued before this continuation on the UI dispatcher.
+                StatusText.Text = F("BatchFinished", pending.Length - failed, failed);
+            }
+            finally
+            {
+                (provider as IDisposable)?.Dispose();
+                if (crispTranslator is not null) await crispTranslator.DisposeAsync();
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {

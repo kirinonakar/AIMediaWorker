@@ -133,7 +133,7 @@
   <data name="FileAssociationsSelectionRequiredMessage"><value>拡張子を1つ以上選択してください。</value></data>
   <data name="DefaultAppsOpenFailedMessage"><value>Windowsの既定のアプリ設定を開けませんでした。</value></data>
   <data name="AsrInstallationHeading.Text"><value>音声認識のインストール</value></data>
-  <data name="AsrInstallationDescription.Text"><value>下で指定したasr-workerフォルダーにCrispASRランタイムと上で選択したASRモデルをインストールします。FFmpegも同じフォルダーにインストールしますが、PATHにFFmpegがある場合はPATHを優先してインストールをスキップします。インストール済みの項目はスキップします。</value></data>
+  <data name="AsrInstallationDescription.Text"><value>下で指定したasr-workerフォルダーにCrispASRランタイム、上で選択したASRモデル、Hy-MT3 1.8B翻訳モデルをインストールします。FFmpegも同じフォルダーにインストールしますが、PATHにFFmpegがある場合はPATHを優先してインストールをスキップします。インストール済みの項目はスキップします。</value></data>
   <data name="AsrWorkerFolderSetting.Text"><value>asr-worker フォルダー</value></data>
   <data name="AsrWorkerFolderInput.PlaceholderText"><value>空欄では実行ファイルと同じフォルダーの asr-worker を既定で使用します</value></data>
   <data name="BrowseAsrWorkerFolderButton.Content"><value>参照…</value></data>
@@ -162,6 +162,8 @@
   <data name="AsrRuntimeVersionUnknownText"><value>インストール済みのCrispASRバージョンを確認できません。バージョン{0}にアップグレードできます。</value></data>
   <data name="AsrModelInstalledText"><value>{0}モデルはインストール済みです。</value></data>
   <data name="AsrModelNotInstalledText"><value>{0}モデルがインストールされていません。インストールを押してダウンロードしてください。</value></data>
+  <data name="AsrTranslationModelInstalledText"><value>{0}翻訳モデルはインストール済みです。</value></data>
+  <data name="AsrTranslationModelNotInstalledText"><value>{0}翻訳モデルがインストールされていません。インストールを押してダウンロードしてください。</value></data>
   <data name="UpgradeAsrButton.Content"><value>アップグレード</value></data>
   <data name="AsrUpgradeStartingMessage"><value>CrispASRランタイムのアップグレードを準備中…</value></data>
   <data name="AsrUpgradeRuntimeMessage"><value>CrispASRランタイムをアップグレード中: {0}</value></data>
@@ -260,7 +262,13 @@ SHA-256: {3}
   <data name="WebDavConnectionCancelled"><value>WebDAV接続をキャンセルしました。</value></data>
   <data name="LiveCaptionEngineSetting.Text"><value>リアルタイム字幕エンジン</value></data>
   <data name="LiveCaptionEngineLocalOption"><value>ローカル ASR + LLM 翻訳</value></data>
+  <data name="LiveCaptionEngineCrispAsrOption"><value>CrispASR + Hy-MT3 翻訳</value></data>
   <data name="LiveCaptionEngineGeminiOption"><value>Gemini 4 Live Translate</value></data>
+  <data name="CrispAsrLiveDescription.Text"><value>CrispASR翻訳は動画とバッチの字幕をローカルASRモデルでできるだけ速く作成し、ローカルのHy-MT3 1.8B Q8_0モデルをCrispASR DLLのchat APIで呼び出して翻訳するため、先の字幕が再生前に準備されます。Windows字幕とカメラ字幕はリアルタイムで翻訳します。テキストLLM、APIキー、別プロセスは不要で、インストール時にHy-MT3モデルをasr-workerフォルダーへダウンロードします。</value></data>
+  <data name="CrispAsrLiveRuntimeMissingMessage"><value>CrispASRランタイム（crispasr.dll）が見つかりません。設定 → ASRインストールでCrispASRをインストールまたはアップグレードしてください。</value></data>
+  <data name="CrispAsrLiveModelMissingMessage"><value>選択したASRモデルが見つかりません。設定 → ASRインストールでインストールしてください。</value></data>
+  <data name="CrispAsrLiveTranslationModelMissingMessage"><value>Hy-MT3翻訳モデルが見つかりません。設定 → ASRインストールでインストールしてください。</value></data>
+  <data name="StatusCrispAsrLiveStreaming"><value>CrispASRとHy-MT3でリアルタイム翻訳をストリーミングしています。</value></data>
   <data name="GeminiLiveModelSetting.Text"><value>Gemini Live モデル</value></data>
   <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate は Windows 字幕、カメラのリアルタイム字幕、動画の再生で使用されます。再生中は再生位置に合わせて音声を 1 つの Live API セッションへ送信するため、字幕がリアルタイムで表示されそのまま記録されます。Google プロバイダーの API キーを使用します。バッチ字幕は常にローカルの Qwen3 ASR モデルを使用します。</value></data>
   <data name="GeminiLiveApiKeyMissingTitle"><value>Google API キーが必要です</value></data>

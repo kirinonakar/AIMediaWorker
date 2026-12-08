@@ -10,7 +10,7 @@ public sealed record TranslationProgress(int Completed, int Total);
 public sealed record TranslationBatch(IReadOnlyDictionary<Guid, string> Items, int Completed, int Total);
 public sealed record VisionTranslation(string SourceText, string Translation);
 
-public sealed class LlmService(ILlmProvider provider, string model, Settings.ThinkingLevel thinkingLevel = Settings.ThinkingLevel.Default)
+public sealed class LlmService(ILlmProvider provider, string model, Settings.ThinkingLevel thinkingLevel = Settings.ThinkingLevel.Default) : ISubtitleBatchTranslator
 {
     public async Task<VisionTranslation> RecognizeAndTranslateImageAsync(
         ReadOnlyMemory<byte> pngBytes,

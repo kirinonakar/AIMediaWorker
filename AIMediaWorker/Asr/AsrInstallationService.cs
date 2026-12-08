@@ -16,6 +16,10 @@ public sealed class AsrInstallationService
     // qwen3vl + mmproj pair and cannot be consumed by CrispASR.
     private const string AlignerModelUrl = "https://huggingface.co/cstr/qwen3-forced-aligner-0.6b-GGUF/resolve/main/qwen3-forced-aligner-0.6b-q8_0.gguf?download=true";
 
+    // Hy-MT3 1.8B Q8_0 is the translation chat LLM loaded by the in-process
+    // CrispASR chat API for the CrispASR translation mode.
+    public const string TranslationModelUrl = "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q8_0.gguf?download=true";
+
     // The pinned CrispASR release. The archive contains the complete bin folder,
     // including the CUDA and ggml DLLs required by crispasr.dll.
     public const string CrispAsrVersion = "0.8.57";
@@ -64,11 +68,19 @@ public sealed class AsrInstallationService
 
         Directory.CreateDirectory(_modelsDirectory);
         var model = AsrModelCatalog.Resolve(modelId);
-        var modelRangeEnd = model.UsesQwen3Aligner ? 0.65 : 1.0;
+        var modelRangeEnd = model.UsesQwen3Aligner ? 0.55 : 0.60;
         await DownloadModelAsync("asr", model.DownloadUrl, model.FileName, 0.30, modelRangeEnd, progress, cancellationToken,
             CrispAsrModelFormat.IsSupportedAsrModel).ConfigureAwait(false);
+        var translationRangeStart = modelRangeEnd;
         if (model.UsesQwen3Aligner)
-            await DownloadModelAsync("aligner", AlignerModelUrl, AsrRuntimePaths.AlignerModelFileName, modelRangeEnd, 1.0, progress, cancellationToken).ConfigureAwait(false);
+        {
+            await DownloadModelAsync("aligner", AlignerModelUrl, AsrRuntimePaths.AlignerModelFileName, modelRangeEnd, 0.70, progress, cancellationToken).ConfigureAwait(false);
+            translationRangeStart = 0.70;
+        }
+        // The CrispASR translation engine needs Hy-MT3 on disk; existing
+        // components are skipped so reinstall only fetches what is missing.
+        await DownloadModelAsync("translation", TranslationModelUrl, AsrRuntimePaths.TranslationModelFileName,
+            translationRangeStart, 1.0, progress, cancellationToken).ConfigureAwait(false);
         progress?.Report(new("complete", _modelsDirectory, 1.0));
     }
 

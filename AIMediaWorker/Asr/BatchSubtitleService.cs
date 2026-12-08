@@ -12,10 +12,11 @@ public sealed record BatchSubtitleUpdate(string? Path, BatchSubtitleStage Stage,
     string? OriginalPath = null, string? TranslationPath = null, string? Error = null);
 
 /// <summary>Processes local media sequentially, keeping each file's results independent of playback.</summary>
-public sealed class BatchSubtitleService(IAsrEngine engine, LlmService? translator = null)
+public sealed class BatchSubtitleService(IAsrEngine engine, ISubtitleBatchTranslator? translator = null)
 {
-    // Batch subtitle generation always uses the local Qwen3 ASR model; Gemini 4 Live
-    // Translate is reserved for Windows captions and camera live captions.
+    // Batch subtitle generation always uses the local ASR model. Translation uses
+    // the configured text LLM, or the in-process Hy-MT3 chat model when the
+    // CrispASR translation engine is selected.
     public async Task RunAsync(IReadOnlyList<string> paths, AppSettings settings,
         IProgress<BatchSubtitleUpdate>? progress = null, CancellationToken cancellationToken = default,
         bool translateGeneratedSubtitles = false)
