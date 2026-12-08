@@ -4,7 +4,7 @@
 
 AIMediaWorker is a Windows 10/11 desktop media player and subtitle workstation built with WinUI 3, .NET 11, libmpv, FFmpeg, and the prebuilt CrispASR native runtime loaded directly from C#.
 
-It plays local files, HTTP/HTTPS streams, HLS/DASH sources, and WebDAV media; imports SRT/WebVTT/ASS/SAMI subtitles and edits them on a timeline; captures screenshots and records the desktop with system audio (optional capture only launch); creates offline or live captions with Qwen3-ASR, or live translated captions with Gemini 4 Live Translate, which recognizes and translates audio in a single Live API session; and translates or summarizes transcripts through local and cloud LLM providers.
+It plays local files, HTTP/HTTPS streams, HLS/DASH sources, and WebDAV media; imports SRT/WebVTT/ASS/SAMI subtitles and edits them on a timeline; captures screenshots and records the desktop with system audio (optional capture only launch); creates offline or live captions with Qwen3-ASR or Cohere Transcribe 2 models; translates video and batch subtitles through the in-process Hy-MT3 model or live captions with Gemini 4 Live Translate, which recognizes and translates audio in a single Live API session; and translates or summarizes transcripts through local and cloud LLM providers.
 
 Gemini 4 Live Translate also runs while media plays: it streams the selected audio track to the Live API at the playback pace, shows each translated segment as soon as it arrives like a Windows caption, and records the finalized segments as editable cues. See [Gemini 4 Live Translate](#gemini-4-live-translate).
 
@@ -22,9 +22,13 @@ in one go; components that are already present are skipped:
 - **FFmpeg and FFprobe** → downloaded to `asr-worker\ffmpeg` (a system `PATH`
   installation is used instead when present)
 - **CrispASR runtime** → downloaded to `asr-worker\crispasr`
-- **Qwen3 ASR and aligner models** → `Qwen3-ASR-1.7B-Q8_0.gguf` (CrispASR
-  single-file `qwen3asr` Q8_0 model) and `qwen3-forced-aligner-0.6b-q8_0.gguf`
-  downloaded to `asr-worker\models`
+- **Selected ASR model** → `Cohere-Transcribe-2-Q8_0.gguf` by default, or
+  `Qwen3-ASR-1.7B-Q8_0.gguf` / `Cohere-Transcribe-2-Nano-Q8_0.gguf` when
+  another model is selected, downloaded to `asr-worker\models`
+- **Qwen3 forced aligner** → `qwen3-forced-aligner-0.6b-q8_0.gguf`, downloaded
+  only for the Qwen3 model; the Cohere models provide native word timestamps
+- **Hy-MT3 translation model** → `Hy-MT3-1.8B-Q8_0.gguf`, downloaded to
+  `asr-worker\models` for the CrispASR + Hy-MT3 translation engine
 
 The `asr-worker` folder defaults to `asr-worker` beside the executable, and
 leaving the **asr-worker folder** box empty in **Settings → Automatic speech
@@ -32,9 +36,10 @@ recognition** keeps that default. Pointing the box at another folder makes the
 runtime, FFmpeg, and models load from (and install into) that folder instead.
 A system `PATH` FFmpeg still takes priority and is not downloaded again.
 
-In **Settings → Automatic speech recognition**, configure: Device (`Auto`,
-`Cpu`, `Cuda`), precision, VAD, language, and chunk duration. Manual setup
-instructions for each component follow below.
+In **Settings → Automatic speech recognition**, configure the ASR model,
+forced aligner (Qwen3 only), runtime folder, device (`Auto` or `Cpu`),
+precision (`Auto`; the GGUF fixes it), VAD, language, and chunk duration.
+Manual setup instructions for each component follow below.
 
 ## Requirements
 
@@ -45,7 +50,7 @@ instructions for each component follow below.
 - x64 libmpv with its dependent DLLs.
 - FFmpeg and FFprobe 6 or newer on `PATH`.
 - The prebuilt native CrispASR runtime under `asr-worker/crispasr`.
-- For practical Qwen inference: an NVIDIA CUDA GPU with current drivers and enough VRAM. CPU mode is supported but substantially slower.
+- For practical local ASR and Hy-MT3 translation: an NVIDIA CUDA GPU with current drivers and enough VRAM. CPU mode is supported but substantially slower.
 
 The application does not bundle libmpv, FFmpeg, model weights, credentials, or API keys.
 The Windows App SDK runtime is deployed self-contained with the application, so the unpackaged executable does not require a separately registered Windows App Runtime.
@@ -109,15 +114,15 @@ ffprobe -version
 FFmpeg is used as the audio extractor for ASR. Child processes are terminated
 when work is cancelled.
 
-## Native Qwen3 and CrispASR setup
+## Native ASR and CrispASR setup
 
 ### Install the CrispASR runtime
 
 AIMediaWorker uses CrispASR in-process through its C ABI. Download the full
-Windows CUDA **lib** bundle below. The currently tested runtime is CrispASR
-v0.8.29:
+Windows CUDA **lib** bundle below. The app installs CrispASR v0.8.57, which
+includes the chat C ABI used by Hy-MT3 translation:
 
-- [Download `libcrispasr-windows-x86_64-cuda.tar.gz`](https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.29/libcrispasr-windows-x86_64-cuda.tar.gz)
+- [Download `libcrispasr-windows-x86_64-cuda.tar.gz`](https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.57/libcrispasr-windows-x86_64-cuda.tar.gz)
 - [View all CrispASR releases](https://github.com/CrispStrobe/CrispASR/releases)
 
 The full bundle is self-contained and includes `crispasr.dll`, the `ggml`
@@ -153,7 +158,29 @@ asr-worker/
 The CrispASR runtime and model storage paths are fixed below
 the executable's `asr-worker` directory.
 
-Offline processing extracts bounded chunks, applies a native amplitude gate when VAD is enabled, restores global microsecond timestamps, uses the CrispASR forced aligner, and emits subtitles before the complete file finishes. The live path uses a bounded rolling PCM window because the Qwen3 C ABI is consumed through synchronous session calls.
+Offline processing extracts bounded chunks, applies a native amplitude gate when VAD is enabled, restores global microsecond timestamps, uses the forced aligner when the selected model needs one, and emits subtitles before the complete file finishes. The live path uses a bounded rolling PCM window because the C ABI is consumed through synchronous session calls.
+
+### ASR and translation models
+
+The installer and **Settings → Automatic speech recognition** offer three ASR
+models. Each is a single GGUF that CrispASR opens by inspecting its
+`general.architecture` metadata:
+
+| Model | Stored file | Notes |
+|---|---|---|
+| Qwen3-ASR 1.7B | `Qwen3-ASR-1.7B-Q8_0.gguf` | Uses `qwen3-forced-aligner-0.6b-q8_0.gguf` for word timestamps. |
+| Cohere Transcribe 2 (default) | `Cohere-Transcribe-2-Q8_0.gguf` | Native word timestamps, so no aligner is downloaded or applied. |
+| Cohere Transcribe 2 Nano | `Cohere-Transcribe-2-Nano-Q8_0.gguf` | Smaller and faster Cohere variant with the same native word timestamps. |
+
+The selected ASR model is used for file transcription, live captions, and batch
+jobs; the matching GGUF must be present in `asr-worker\models`.
+
+The **CrispASR + Hy-MT3 translation** engine is the default and additionally loads
+`Hy-MT3-1.8B-Q8_0.gguf` ([tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF))
+through CrispASR's in-process chat C ABI. No text LLM provider or API key is
+needed for that engine. Video and batch subtitles are transcribed first and then
+translated as fast as the models can run, while Windows and camera captions
+translate live.
 
 ## Subtitle workflow
 
@@ -166,7 +193,7 @@ Offline processing extracts bounded chunks, applies a native amplitude gate when
 
 The subtitle encoding setting supports UTF-8 and installed Windows code pages. Editor changes are mirrored to mpv through a debounced temporary ASS overlay and are protected by save/discard prompts.
 
-With the live caption engine set to Gemini 4 Live Translate, playback streams the selected audio track to a Live API session at the playback pace. Each translated segment is shown immediately like a Windows caption and is recorded into the subtitle document as it arrives, so the file can be saved after watching. With the local engine, or for batch subtitle generation, the local Qwen3 ASR model runs first and the configured text LLM translates the result.
+With the live caption engine set to Gemini 4 Live Translate, playback streams the selected audio track to a Live API session at the playback pace. Each translated segment is shown immediately like a Windows caption and is recorded into the subtitle document as it arrives, so the file can be saved after watching. With the local engine, the whole file is transcribed first at the ASR model's own pace, and the configured text LLM translates the generated cues. With **CrispASR + Hy-MT3 translation**, the same file-based path uses the in-process Hy-MT3 model instead, so upcoming cues and their translations are ready ahead of playback. Batch subtitle generation follows the same translation choice.
 
 ## Camera and live captions
 
@@ -174,12 +201,26 @@ Open **Tools → Camera and live captions**:
 
 1. Select a camera, microphone, and supported camera format.
 2. Start preview; optionally save MP4 capture.
-3. Configure Qwen first, then start live captions.
+3. Configure the ASR model first, then start live captions.
 
-The live caption engine setting also offers Gemini 4 Live Translate. That engine is used
-for Windows captions, camera live captions, and video playback. During playback the audio
-is streamed at the playback pace and every translated segment is recorded as a cue, while
-batch subtitles keep using the local Qwen3 ASR model and the configured text LLM.
+**Settings → AI → Live caption engine** offers three choices:
+
+- **Local ASR + LLM translation** — rolling local ASR with the configured text
+  LLM; used for Windows and camera captions.
+- **CrispASR + Hy-MT3 translation** — in-process ASR and the local Hy-MT3 1.8B
+  Q8_0 model through CrispASR's chat C ABI. Windows and camera captions
+  translate live; video and batch subtitles keep the faster file-based ASR path
+  and translate ahead of playback. No API key or text LLM is needed.
+- **Gemini 4 Live Translate** — cloud Live API session used for Windows
+  captions, camera live captions, and video playback. During playback the audio
+  is streamed at the playback pace and every translated segment is recorded as a
+  cue.
+
+The default engine is **CrispASR + Hy-MT3 translation**.
+
+**Translation language** (Settings → AI) applies to all three engines. The
+local LLM receives the text as entered, Hy-MT3 receives the matching English
+language name in its prompt, and Gemini Live Translate maps it to a BCP-47 code.
 
 Microphone audio is captured through WASAPI, resampled to 16 kHz mono PCM, and passed through bounded drop-oldest channels. Partial captions are visually dimmed; final captions are fully opaque. Windows loopback captions decode a rolling window every second, keep the recent ASR tail editable, and send only newly committed clause-sized deltas to the translation model. Streaming translation tokens are rendered immediately; an idle flush handles stable text that has not yet reached punctuation. Font, size, colors, position, and maximum lines are configurable under Capture defaults. Windows camera/microphone privacy settings must permit desktop access.
 
@@ -187,7 +228,7 @@ Microphone audio is captured through WASAPI, resampled to 16 kHz mono PCM, and p
 
 Gemini 4 Live Translate is the optional cloud live caption engine. A single
 Gemini Live API session recognizes the speech and produces the translation, so
-this engine needs neither the local Qwen3 ASR model nor a separate text LLM
+this engine needs neither the local ASR model nor a separate text LLM
 translation step.
 
 Select it in **Settings → AI → Live caption engine**, set the **Gemini Live
@@ -239,8 +280,9 @@ no text LLM model needs to be configured for these captions.
 - Translations can trail the speech by the model's response time. Interim
   display and the playback lead keep captions close to real time, but exact
   timing depends on the session.
-- Batch subtitle generation always uses the local Qwen3 ASR model followed by
-  the configured text LLM, regardless of the live caption engine setting.
+- Batch subtitle generation always uses the local ASR model. Translation uses
+  Hy-MT3 when **CrispASR + Hy-MT3 translation** (the default) is selected,
+  otherwise the configured text LLM.
 
 ## Screen capture and recording
 
@@ -295,6 +337,9 @@ Supported provider profiles:
 
 API keys are stored in Windows Credential Manager.
 
+The **CrispASR + Hy-MT3 translation** engine bypasses these providers: Hy-MT3
+runs locally through CrispASR's chat C ABI and needs no API key.
+
 ## Keyboard shortcuts
 
 | Gesture | Action |
@@ -348,8 +393,10 @@ AIMediaWorker uses, links to, or can download third-party software, native runti
 | [NAudio](https://github.com/naudio/NAudio) 2.2.1 | WASAPI microphone and system-audio loopback capture | MIT; see the package `license.txt`. |
 | [mpv/libmpv](https://github.com/mpv-player/mpv) | Media playback | GPLv2 or later by default. The exact binary distribution and its bundled libraries may carry additional notices. |
 | [FFmpeg](https://ffmpeg.org/legal.html) / FFprobe | ASR audio extraction | LGPLv2.1 or later by default; optional GPL components can change the terms. Follow the license files included with the downloaded build. |
-| [CrispASR](https://github.com/CrispStrobe/CrispASR) native runtime | Qwen3 ASR and forced alignment | CrispASR itself is MIT; its bundled dependencies and notices remain separately licensed. |
+| [CrispASR](https://github.com/CrispStrobe/CrispASR) native runtime | ASR, in-process chat translation, and forced alignment | CrispASR itself is MIT; its bundled dependencies and notices remain separately licensed. |
 | [Qwen3-ASR-1.7B GGUF](https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF) and [Qwen3-ForcedAligner-0.6B GGUF](https://huggingface.co/cstr/qwen3-forced-aligner-0.6b-GGUF) | Downloaded ASR model weights | Apache-2.0 according to the respective model cards. Model-specific terms still apply. |
+| [Cohere Transcribe 2 GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF) and [Transcribe 2 Nano GGUF](https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF) | Downloaded ASR model weights | See the respective model cards; model-specific terms still apply. |
+| [Hy-MT3-1.8B GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) | Downloaded translation model weights | Apache-2.0 according to the model card. Model-specific terms still apply. |
 | [Microsoft.NET.Test.Sdk](https://github.com/microsoft/vstest) 18.0.1 | Test-only dependency | MIT. |
 | [xUnit](https://github.com/xunit/xunit) 2.9.3 and [xunit.runner.visualstudio](https://github.com/xunit/visualstudio.xunit) 3.1.5 | Test-only dependencies | Apache-2.0. |
 

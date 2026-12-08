@@ -19,7 +19,7 @@ public static class AsrModelCatalog
     public const string Transcribe2Id = "cohere-transcribe-2.0";
     public const string Transcribe2NanoId = "cohere-transcribe-2.0-nano";
 
-    // Q8_0 matches the precision the Qwen3 default already used.
+    // Q8_0 matches the precision the installer has used for local models.
     private const string Qwen3Url = "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/main/qwen3-asr-1.7b-q8_0.gguf?download=true";
     private const string Transcribe2Url = "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf?download=true";
     private const string Transcribe2NanoUrl = "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2-nano-q8_0.gguf?download=true";
@@ -36,7 +36,8 @@ public static class AsrModelCatalog
             "cohere-transcribe-v2", UsesQwen3Aligner: false)
     ];
 
-    public static AsrModelDefinition Default => Models[0];
+    // Cohere Transcribe 2 is the default; Qwen3 stays available in the list.
+    public static AsrModelDefinition Default => Models.First(model => model.Id == Transcribe2Id);
 
     /// <summary>Resolves a catalog entry from its id or from a stored file name.</summary>
     public static AsrModelDefinition Resolve(string? idOrFileName)

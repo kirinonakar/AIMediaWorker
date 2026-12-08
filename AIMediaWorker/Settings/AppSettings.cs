@@ -69,7 +69,7 @@ public sealed class SegmentationSettings
 
 public sealed class AsrSettings
 {
-    public const string DefaultModelId = AsrRuntimePaths.AsrModelFileName;
+    public const string DefaultModelId = AsrRuntimePaths.Transcribe2ModelFileName;
     public const string DefaultAlignerId = AsrRuntimePaths.AlignerModelFileName;
 
     // Custom asr-worker folder holding crispasr, ffmpeg, and models. Null uses
@@ -77,7 +77,7 @@ public sealed class AsrSettings
     public string? WorkerDirectory { get; set; }
     // Catalog id from AsrModelCatalog; ModelPath keeps the GGUF file name the
     // engine loads, so older settings files continue to resolve.
-    public string? ModelId { get; set; } = AsrModelCatalog.Qwen3Id;
+    public string? ModelId { get; set; } = AsrModelCatalog.Transcribe2Id;
     public string? ModelPath { get; set; } = DefaultModelId;
     public string? AlignerPath { get; set; } = DefaultAlignerId;
     public string CrispAsrRuntimeDirectory { get; set; } = AsrRuntimePaths.CrispAsrRuntimeDirectory;
@@ -140,9 +140,9 @@ public sealed class LlmSettings
     public ThinkingLevel ThinkingLevel { get; set; } = ThinkingLevel.Default;
     public string TranslationLanguage { get; set; } = "English";
     public bool TranslateSubtitles { get; set; }
-    // Live captions either combine the local ASR model with a text LLM, or use
-    // Gemini 4 Live Translate to recognize and translate the audio in one session.
-    public LiveTranslateMode LiveTranslate { get; set; } = LiveTranslateMode.LocalLlm;
+    // Live captions combine the local ASR model with a text LLM, translate it
+    // with the in-process Hy-MT3 chat model, or use Gemini 4 Live Translate.
+    public LiveTranslateMode LiveTranslate { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
     public string GeminiLiveModel { get; set; } = DefaultGeminiLiveModel;
     public Dictionary<string, List<string>> CachedModels { get; set; } = [];
 }
