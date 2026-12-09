@@ -330,8 +330,11 @@ public sealed partial class CameraWindow : Window
 
     private void OnCaptionReceived(object? sender, AsrEvent result) => DispatcherQueue.TryEnqueue(() =>
     {
+        var text = result.Text ?? result.Segment?.Text;
+        if (string.IsNullOrWhiteSpace(text)) return;
+
         CaptionBackground.Visibility = Visibility.Visible;
-        CaptionText.Text = result.Text ?? result.Segment?.Text ?? string.Empty;
+        CaptionText.Text = text;
         CaptionText.Opacity = result.Event == "partial" ? 0.72 : 1;
         CaptionTranslationText.Text = string.Empty;
         CaptionTranslationText.Visibility = Visibility.Collapsed;
