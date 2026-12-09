@@ -46,6 +46,10 @@ public interface ILlmProvider
     {
         yield return await GenerateAsync(model, systemPrompt, userPrompt, options, cancellationToken).ConfigureAwait(false);
     }
+
+    // Level the provider will actually apply for the model. Providers that snap requests to
+    // model-specific levels override this so callers can size token budgets accurately.
+    ThinkingLevel ResolveThinkingLevel(string model, ThinkingLevel level) => level;
 }
 
 public sealed class LlmProviderException(string provider, string message, int? statusCode = null, Exception? innerException = null) : Exception(message, innerException)

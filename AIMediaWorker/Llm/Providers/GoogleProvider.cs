@@ -39,7 +39,8 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
         using var request = new HttpRequestMessage(HttpMethod.Post, $"models/{Uri.EscapeDataString(model)}:generateContent?key={Uri.EscapeDataString(_apiKey)}") { Content = JsonContent.Create(body, options: LlmJson.Options) };
         using var response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
         var root = await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellationToken).ConfigureAwait(false);
-        return root?["candidates"]?[0]?["content"]?["parts"]?[0]?["text"]?.GetValue<string>() ?? throw new LlmProviderException(Id, "Google Gemini returned no generated text.");
+        var text = JoinResponseText(root);
+        return text.Length > 0 ? text : throw new LlmProviderException(Id, "Google Gemini returned no generated text.");
     }
 
     public async Task<string> GenerateWithImageAsync(
@@ -68,8 +69,8 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
         { Content = JsonContent.Create(body, options: LlmJson.Options) };
         using var response = await SendAsync(request, cancellationToken).ConfigureAwait(false);
         var root = await response.Content.ReadFromJsonAsync<JsonObject>(cancellationToken: cancellationToken).ConfigureAwait(false);
-        return root?["candidates"]?[0]?["content"]?["parts"]?[0]?["text"]?.GetValue<string>()
-            ?? throw new LlmProviderException(Id, "Google Gemini returned no generated text.");
+        var text = JoinResponseText(root);
+        return text.Length > 0 ? text : throw new LlmProviderException(Id, "Google Gemini returned no generated text.");
     }
 
     public async IAsyncEnumerable<string> GenerateStreamingAsync(
@@ -92,9 +93,37 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
             JsonNode? root;
             try { root = JsonNode.Parse(line[5..].Trim()); }
             catch (JsonException) { continue; }
-            var text = root?["candidates"]?[0]?["content"]?["parts"]?[0]?["text"]?.GetValue<string>();
+            var text = JoinResponseText(root);
             if (!string.IsNullOrEmpty(text)) yield return text;
         }
+    }
+
+    private static string JoinResponseText(JsonNode? root)
+    {
+        if (root?["candidates"]?[0]?["content"]?["parts"] is not JsonArray parts) return string.Empty;
+        var builder = new StringBuilder();
+        foreach (var part in parts)
+        {
+            // Thinking models can prepend thought parts, and Gemma may answer with an empty first part.
+            if (part?["thought"] is JsonValue thought && thought.TryGetValue<bool>(out var isThought) && isThought) continue;
+            if (part?["text"]?.GetValue<string>() is { } partText) builder.Append(partText);
+        }
+        return builder.ToString();
+    }
+
+    public Settings.ThinkingLevel ResolveThinkingLevel(string model, Settings.ThinkingLevel level)
+    {
+        // Gemini 2.5 uses thinking budgets rather than the level ladder, and Default leaves the choice to the server.
+        if (level == Settings.ThinkingLevel.Default || model.Contains("gemini-2.5", StringComparison.OrdinalIgnoreCase)) return level;
+        if (NearestSupportedLevel(model, level) is not { } nearest) return level;
+        return nearest switch
+        {
+            0 => Settings.ThinkingLevel.Minimal,
+            1 => Settings.ThinkingLevel.Low,
+            2 => Settings.ThinkingLevel.Medium,
+            3 => Settings.ThinkingLevel.High,
+            _ => Settings.ThinkingLevel.XHigh
+        };
     }
 
     private static JsonObject CreateGenerationBody(string model, string systemPrompt, string userPrompt, LlmGenerationOptions options)
@@ -146,7 +175,10 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
         return wireLevel is null ? null : new JsonObject { ["thinkingLevel"] = wireLevel };
     }
 
-    private static string? ClosestThinkingLevel(string model, Settings.ThinkingLevel level)
+    private static string? ClosestThinkingLevel(string model, Settings.ThinkingLevel level) =>
+        NearestSupportedLevel(model, level) is { } nearest ? ThinkingLadder[nearest] : null;
+
+    private static int? NearestSupportedLevel(string model, Settings.ThinkingLevel level)
     {
         var supported = SupportedThinkingLevels(model);
         if (supported.Length == 0) return null;
@@ -161,7 +193,7 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
         var nearest = supported[0];
         foreach (var candidate in supported)
             if (Math.Abs(candidate - requested) <= Math.Abs(nearest - requested)) nearest = candidate;
-        return ThinkingLadder[nearest];
+        return nearest;
     }
 
     private static int[] SupportedThinkingLevels(string model)
@@ -173,8 +205,8 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
         if (!name.Contains("gemini-3")) return [];
         if (name.Contains("flash-lite-image")) return [0, 3];
         if (name.Contains("-pro")) return name.Contains("3.1-pro") ? [1, 2, 3] : [1, 3];
-        // Only the original Gemini 3 Flash accepts "minimal"; later Flash and Flash-Lite models start at "low".
-        if (name.Contains("3.8-flash") || name.Contains("3.6-flash") || name.Contains("3.5-flash") || name.Contains("3.1-flash")) return [1, 2, 3];
+        // Gemini 3.8 (and 3.7) Flash dropped "minimal"; every earlier Flash and Flash-Lite model accepts it.
+        if (name.Contains("3.8-flash") || name.Contains("3.7-flash")) return [1, 2, 3];
         return [0, 1, 2, 3];
     }
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)

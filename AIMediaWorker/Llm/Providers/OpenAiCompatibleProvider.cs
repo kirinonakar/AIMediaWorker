@@ -177,7 +177,10 @@ public sealed class UnslothProvider(string? apiKey = null, Uri? baseUri = null, 
     protected override void ConfigureThinking(JsonObject body, LlmGenerationOptions options)
     {
         if (options.ThinkingLevel == Settings.ThinkingLevel.Default) return;
-        var enabled = options.ThinkingLevel != Settings.ThinkingLevel.Off;
+        // Gemma chat templates toggle thinking instead of scaling it, so Minimal must disable it there.
+        var gemma = body["model"]?.GetValue<string>()?.Contains("gemma-4", StringComparison.OrdinalIgnoreCase) == true;
+        var enabled = options.ThinkingLevel != Settings.ThinkingLevel.Off
+            && !(gemma && options.ThinkingLevel == Settings.ThinkingLevel.Minimal);
         body["enable_thinking"] = enabled;
         body["chat_template_kwargs"] = new JsonObject { ["enable_thinking"] = enabled };
         body["reasoning_effort"] = options.ThinkingLevel switch

@@ -94,9 +94,15 @@ public sealed class LlmService(ILlmProvider provider, string model, Settings.Thi
             NEW_STABLE_TEXT:
             {stableSourceDelta}
             """;
-        // Reasoning tokens share the output limit on several providers, so keep headroom when the
-        // user explicitly asked for deep reasoning instead of silently shortening the translation.
-        var maximumOutputTokens = thinkingLevel is Settings.ThinkingLevel.High or Settings.ThinkingLevel.XHigh or Settings.ThinkingLevel.Max ? 4_096 : 256;
+        // Size the output budget from the level the provider will actually apply: Google snaps requests
+        // to model-specific levels, so e.g. Gemma's Medium really runs as High.
+        var appliedThinkingLevel = provider.ResolveThinkingLevel(model, thinkingLevel);
+        var maximumOutputTokens = appliedThinkingLevel switch
+        {
+            Settings.ThinkingLevel.High or Settings.ThinkingLevel.XHigh or Settings.ThinkingLevel.Max => 4_096,
+            Settings.ThinkingLevel.Medium => 1_024,
+            _ => 256
+        };
         var builder = new StringBuilder();
         await foreach (var chunk in provider.GenerateStreamingAsync(
             model,
