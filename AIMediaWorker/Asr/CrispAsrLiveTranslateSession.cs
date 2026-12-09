@@ -73,6 +73,9 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
 {
     private const int SampleRate = 16_000;
     private const int MaximumOpenCharacters = 240;
+    // Let the rolling decoder settle briefly so a half-recognized word is not
+    // translated as a separate caption.
+    private const int DraftSettleMilliseconds = 120;
     private readonly object _stateSync = new();
     private readonly CrispAsrLiveTranslateOptions _options;
     private readonly AsrWorkerClient _asr = new();
@@ -90,6 +93,9 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
     private double _latestEndSeconds;
     private int _sentenceId;
     private int _utteranceId;
+    private DraftTranslation? _latestDraft;
+    private string _lastDraftTranslation = string.Empty;
+    private int _draftQueued;
     private bool _completed;
     private bool _completing;
     private bool _disposed;
@@ -241,6 +247,11 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
                 Raise(new CrispAsrLiveCaption(draft, string.Empty, false, endSeconds, 0, 0, _sentenceId + 1));
 
             AppendCommitted(update.CommittedDelta, endSeconds);
+            // Translate the sentence that is still being recognized as well;
+            // waiting for its terminator is what made the Windows caption's
+            // translation appear seconds after its source text.
+            if (!update.IsFinal && !update.IsFlush && draft.Length > 0)
+                QueueDraftTranslation(draft, endSeconds);
             if (update.IsFinal) CompleteTranslations();
             else if (update.IsFlush) FlushPendingTranslation();
         }
@@ -295,6 +306,9 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
 
     private void FlushPendingTranslation()
     {
+        // The open sentence is committed now, so its translation supersedes
+        // any provisional translation that is queued or still in flight.
+        _latestDraft = null;
         var text = _pendingText.Trim();
         if (text.Length > 0) Enqueue(text, _pendingEndSeconds);
         _pendingText = string.Empty;
@@ -305,7 +319,70 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
         var normalized = text.Trim();
         if (normalized.Length == 0) return;
         _sentenceId++;
+        // A committed sentence's own translation replaces the provisional one.
+        _latestDraft = null;
+        _lastDraftTranslation = string.Empty;
         _translations.Writer.TryWrite(new TranslationItem(normalized, endSeconds, _sentenceId));
+    }
+
+    /// <summary>
+    /// Queues the sentence that is still being recognized for translation.
+    /// Only one draft marker is kept in the queue and the newest text replaces
+    /// the previous one, so a slow translator never works through a backlog of
+    /// stale provisional captions.
+    /// </summary>
+    private void QueueDraftTranslation(string draft, double endSeconds)
+    {
+        var text = AppendText(_pendingText, draft).Trim();
+        if (text.Length == 0) return;
+        if (_latestDraft is { } existing && string.Equals(existing.Text, text, StringComparison.Ordinal)) return;
+        _latestDraft = new DraftTranslation(text, draft, endSeconds, _sentenceId + 1);
+        if (Interlocked.CompareExchange(ref _draftQueued, 1, 0) == 0)
+            _translations.Writer.TryWrite(TranslationItem.DraftMarker);
+    }
+
+    private async Task TranslateDraftAsync(CancellationToken cancellationToken)
+    {
+        lock (_stateSync)
+        {
+            if (_latestDraft is null || _completed) return;
+        }
+
+        // Coalesce the rolling updates that arrive while the decoder settles;
+        // only the newest draft is worth translating.
+        await Task.Delay(DraftSettleMilliseconds, cancellationToken).ConfigureAwait(false);
+
+        DraftTranslation? draft;
+        lock (_stateSync)
+        {
+            draft = _latestDraft;
+            if (_completed || draft is null ||
+                string.Equals(draft.Text, _lastDraftTranslation, StringComparison.Ordinal)) return;
+        }
+
+        var translator = _translator;
+        if (translator is null) return;
+        string translated;
+        try
+        {
+            translated = await translator.TranslateAsync(draft.Text, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception exception)
+        {
+            try { _options.Diagnostic?.Invoke($"draft translation failed: {exception.Message}"); } catch { }
+            return;
+        }
+        if (translated.Length == 0) return;
+
+        lock (_stateSync)
+        {
+            // A newer draft, the committed sentence, or the end of the stream
+            // has superseded this text while it was being translated.
+            if (!ReferenceEquals(_latestDraft, draft) || _completed) return;
+            _lastDraftTranslation = draft.Text;
+            Raise(new CrispAsrLiveCaption(draft.DisplayText, translated, false, draft.EndSeconds, 0, 0, draft.SentenceId));
+        }
     }
 
     private async Task TranslateLoopAsync(CancellationToken cancellationToken)
@@ -314,6 +391,12 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
         {
             await foreach (var item in _translations.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
+                if (item.IsDraft)
+                {
+                    Interlocked.Exchange(ref _draftQueued, 0);
+                    await TranslateDraftAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
                 var translator = _translator;
                 if (translator is null) continue;
                 var started = Stopwatch.GetTimestamp();
@@ -364,5 +447,11 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
     private static bool IsCjk(char value) =>
         value is >= '\u3040' and <= '\u9FFF' or >= '\uAC00' and <= '\uD7AF' or >= '\u3000' and <= '\u303F';
 
-    private sealed record TranslationItem(string Text, double EndSeconds, int SentenceId);
+    private sealed record TranslationItem(string Text, double EndSeconds, int SentenceId, bool IsDraft = false)
+    {
+        public static TranslationItem DraftMarker { get; } = new(string.Empty, 0, 0, IsDraft: true);
+    }
+
+    /// <summary>Provisional sentence text waiting for its live translation.</summary>
+    private sealed record DraftTranslation(string Text, string DisplayText, double EndSeconds, int SentenceId);
 }

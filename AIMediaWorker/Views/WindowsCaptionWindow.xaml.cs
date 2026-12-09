@@ -50,6 +50,7 @@ public sealed partial class WindowsCaptionWindow : Window
     private string _translationSourceContext = string.Empty;
     private string _latestCaptionText = string.Empty;
     private string _latestTranslationText = string.Empty;
+    private bool _latestTranslationIsDraft;
     private long _latestTranslationRevision = -1;
     private long _translationRequestSequence;
     private long _translationGeneration;
@@ -379,6 +380,7 @@ public sealed partial class WindowsCaptionWindow : Window
         var controller = new CrispAsrLiveCaptionController();
         controller.InputTranscriptionReceived += OnCrispAsrInputTranscription;
         controller.OutputTranscriptionReceived += OnCrispAsrOutputTranscription;
+        controller.DraftTranslationReceived += OnCrispAsrDraftTranslation;
         controller.TurnCompleted += OnCrispAsrTurnCompleted;
         controller.Failed += OnCrispAsrFailed;
         _crispAsr = controller;
@@ -405,6 +407,7 @@ public sealed partial class WindowsCaptionWindow : Window
         {
             controller.InputTranscriptionReceived -= OnCrispAsrInputTranscription;
             controller.OutputTranscriptionReceived -= OnCrispAsrOutputTranscription;
+            controller.DraftTranslationReceived -= OnCrispAsrDraftTranslation;
             controller.TurnCompleted -= OnCrispAsrTurnCompleted;
             controller.Failed -= OnCrispAsrFailed;
             try { await controller.StopAsync(); }
@@ -436,6 +439,22 @@ public sealed partial class WindowsCaptionWindow : Window
             if (ReferenceEquals(sender, _crispAsr)) ApplyGeminiOutputTranscription(transcription);
         });
 
+    private void OnCrispAsrDraftTranslation(object? sender, CrispAsrLiveCaption caption) =>
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!ReferenceEquals(sender, _crispAsr) || !_translating) return;
+            var text = NormalizeHistoryText(caption.Translation);
+            if (text.Length == 0) return;
+            // Show the provisional translation as soon as the recognizer has a
+            // sentence candidate; the committed translation replaces it.
+            if (SetLatestTranslation(text, ++_latestTranslationRevision,
+                preserveCurrentAsPrevious: !_latestTranslationIsDraft))
+            {
+                _latestTranslationIsDraft = true;
+                UpdateCaptionFontSize();
+            }
+        });
+
     private void OnCrispAsrTurnCompleted(object? sender, EventArgs e) =>
         DispatcherQueue.TryEnqueue(() =>
         {
@@ -458,6 +477,7 @@ public sealed partial class WindowsCaptionWindow : Window
         _translationSourceContext = string.Empty;
         _geminiTurnActive = false;
         _geminiTranslation = string.Empty;
+        _latestTranslationIsDraft = false;
         if (TranslateButton.IsChecked == true)
         {
             _translating = true;
@@ -521,7 +541,13 @@ public sealed partial class WindowsCaptionWindow : Window
             _geminiTranslation = string.Empty;
         }
         _geminiTranslation = AppendTranslation(_geminiTranslation, text);
-        if (SetLatestTranslation(_geminiTranslation, ++_latestTranslationRevision, startsTurn)) UpdateCaptionFontSize();
+        // A finished sentence must not keep the provisional translation it
+        // replaces as a previous history line.
+        if (SetLatestTranslation(_geminiTranslation, ++_latestTranslationRevision, startsTurn && !_latestTranslationIsDraft))
+        {
+            _latestTranslationIsDraft = false;
+            UpdateCaptionFontSize();
+        }
         if (transcription.Finished) _geminiTurnActive = false;
     }
 
@@ -960,6 +986,7 @@ public sealed partial class WindowsCaptionWindow : Window
         TranslationLatestText.Text = string.Empty;
         _translationPreviousItems.Clear();
         _latestTranslationText = string.Empty;
+        _latestTranslationIsDraft = false;
         _latestTranslationRevision = -1;
         TranslationPreviousText.Visibility = Visibility.Collapsed;
         TranslationLatestText.Visibility = Visibility.Collapsed;
@@ -1068,6 +1095,7 @@ public sealed partial class WindowsCaptionWindow : Window
         {
             crispAsr.InputTranscriptionReceived -= OnCrispAsrInputTranscription;
             crispAsr.OutputTranscriptionReceived -= OnCrispAsrOutputTranscription;
+            crispAsr.DraftTranslationReceived -= OnCrispAsrDraftTranslation;
             crispAsr.TurnCompleted -= OnCrispAsrTurnCompleted;
             crispAsr.Failed -= OnCrispAsrFailed;
             try { await crispAsr.DisposeAsync(); }

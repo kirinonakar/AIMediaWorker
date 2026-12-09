@@ -29,6 +29,8 @@ internal sealed class CrispAsrLiveCaptionController : IAsyncDisposable
     public bool IsRunning { get; private set; }
     public event EventHandler<GeminiLiveTranscription>? InputTranscriptionReceived;
     public event EventHandler<GeminiLiveTranscription>? OutputTranscriptionReceived;
+    /// <summary>Translation of a sentence that is still being recognized.</summary>
+    public event EventHandler<CrispAsrLiveCaption>? DraftTranslationReceived;
     public event EventHandler? TurnCompleted;
     public event EventHandler<Exception>? Failed;
 
@@ -131,11 +133,15 @@ internal sealed class CrispAsrLiveCaptionController : IAsyncDisposable
         if (!string.IsNullOrWhiteSpace(caption.Text))
             InputTranscriptionReceived?.Invoke(this,
                 new GeminiLiveTranscription(caption.Text, !caption.IsFinal, Finished: caption.IsFinal));
-        // Draft translations are revised by CrispASR, so only a committed
-        // sentence's translation is appended to the caption history.
-        if (caption.IsFinal && !string.IsNullOrWhiteSpace(caption.Translation))
-            OutputTranscriptionReceived?.Invoke(this,
-                new GeminiLiveTranscription(caption.Translation, IsInterim: false, Finished: true));
+        if (!string.IsNullOrWhiteSpace(caption.Translation))
+        {
+            if (caption.IsFinal)
+                OutputTranscriptionReceived?.Invoke(this,
+                    new GeminiLiveTranscription(caption.Translation, IsInterim: false, Finished: true));
+            // A provisional translation is replaced by the next one and must
+            // not be appended to the caption history.
+            else DraftTranslationReceived?.Invoke(this, caption);
+        }
         if (caption.IsFinal) TurnCompleted?.Invoke(this, EventArgs.Empty);
     }
 
