@@ -94,12 +94,15 @@ public sealed class LlmService(ILlmProvider provider, string model, Settings.Thi
             NEW_STABLE_TEXT:
             {stableSourceDelta}
             """;
+        // Reasoning tokens share the output limit on several providers, so keep headroom when the
+        // user explicitly asked for deep reasoning instead of silently shortening the translation.
+        var maximumOutputTokens = thinkingLevel is Settings.ThinkingLevel.High or Settings.ThinkingLevel.XHigh or Settings.ThinkingLevel.Max ? 4_096 : 256;
         var builder = new StringBuilder();
         await foreach (var chunk in provider.GenerateStreamingAsync(
             model,
             "You are a low-latency simultaneous subtitle translator. Translate faithfully and concisely, using the supplied context to resolve grammar.",
             prompt,
-            new LlmGenerationOptions(thinkingLevel, 0.1, false, 256),
+            new LlmGenerationOptions(thinkingLevel, 0.1, false, maximumOutputTokens),
             cancellationToken).ConfigureAwait(false))
         {
             if (string.IsNullOrEmpty(chunk)) continue;

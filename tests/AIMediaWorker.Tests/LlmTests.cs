@@ -89,6 +89,68 @@ public sealed class LlmTests
         Assert.Contains("\"data\":\"AQID\"", body);
     }
 
+    [Theory]
+    [InlineData("gemini-3-pro-preview", ThinkingLevel.Off, "low")]
+    [InlineData("gemini-3-pro-preview", ThinkingLevel.Medium, "high")]
+    [InlineData("gemini-3.1-pro-preview", ThinkingLevel.Off, "low")]
+    [InlineData("gemini-3-flash-preview", ThinkingLevel.Off, "minimal")]
+    [InlineData("gemini-3-flash-preview", ThinkingLevel.Minimal, "minimal")]
+    [InlineData("gemini-3.1-pro-preview", ThinkingLevel.Medium, "medium")]
+    [InlineData("gemini-3.1-flash-lite", ThinkingLevel.Minimal, "low")]
+    [InlineData("gemini-4-hydrogen", ThinkingLevel.Max, "xhigh")]
+    [InlineData("gemini-4-hydrogen", ThinkingLevel.XHigh, "xhigh")]
+    [InlineData("gemini-4-hydrogen", ThinkingLevel.Off, "low")]
+    [InlineData("gemini-4-carbon", ThinkingLevel.Max, "high")]
+    [InlineData("gemini-4-carbon", ThinkingLevel.Minimal, "low")]
+    [InlineData("gemma-4-31b-it", ThinkingLevel.Off, "minimal")]
+    [InlineData("gemma-4-31b-it", ThinkingLevel.Minimal, "minimal")]
+    [InlineData("gemma-4-26b-a4b-it", ThinkingLevel.Low, "minimal")]
+    [InlineData("gemma-4-31b-it", ThinkingLevel.High, "high")]
+    public async Task GoogleMapsThinkingLevelToLevelsSupportedByModel(string model, ThinkingLevel level, string wireLevel)
+    {
+        using var document = await CaptureGoogleGenerationAsync(model, level);
+
+        Assert.Equal(wireLevel, document.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingLevel").GetString());
+    }
+
+    [Theory]
+    [InlineData("gemma-3-27b-it", ThinkingLevel.High)]
+    [InlineData("gemini-2.5-pro", ThinkingLevel.Off)]
+    [InlineData("gemini-2.5-pro", ThinkingLevel.Minimal)]
+    public async Task GoogleOmitsThinkingConfigForModelsWithoutSupport(string model, ThinkingLevel level)
+    {
+        using var document = await CaptureGoogleGenerationAsync(model, level);
+
+        Assert.False(document.RootElement.GetProperty("generationConfig").TryGetProperty("thinkingConfig", out _));
+    }
+
+    [Fact]
+    public async Task GoogleKeepsThinkingBudgetForGemini25()
+    {
+        using var off = await CaptureGoogleGenerationAsync("gemini-2.5-flash", ThinkingLevel.Off);
+        using var minimal = await CaptureGoogleGenerationAsync("gemini-2.5-flash", ThinkingLevel.Minimal);
+        using var high = await CaptureGoogleGenerationAsync("gemini-2.5-flash", ThinkingLevel.High);
+
+        Assert.Equal(0, off.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingBudget").GetInt32());
+        Assert.Equal(0, minimal.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingBudget").GetInt32());
+        Assert.Equal(24576, high.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingBudget").GetInt32());
+    }
+
+    private static async Task<System.Text.Json.JsonDocument> CaptureGoogleGenerationAsync(string model, ThinkingLevel level)
+    {
+        string? body = null;
+        using var http = new HttpClient(new CaptureHandler(async request =>
+        {
+            body = await request.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]}}]}") };
+        }));
+        using var provider = new GoogleProvider("test-key", http);
+
+        await provider.GenerateAsync(model, "system", "user", new LlmGenerationOptions(level));
+
+        return System.Text.Json.JsonDocument.Parse(body!);
+    }
+
     [Fact]
     public async Task TranslationMapsByIdWithoutChangingTimestamps()
     {
@@ -313,6 +375,7 @@ public sealed class LlmTests
         using var provider = new OllamaProvider(httpClient: http);
         var chunks = new List<string>();
 
+        Assert.True(provider.Capabilities.SupportsThinkingLevel);
         await foreach (var chunk in provider.GenerateStreamingAsync(
             "model", "system", "user", new LlmGenerationOptions())) chunks.Add(chunk);
 
@@ -351,6 +414,7 @@ public sealed class LlmTests
 
     [Theory]
     [InlineData(ThinkingLevel.Off, false, "none")]
+    [InlineData(ThinkingLevel.Minimal, true, "minimal")]
     [InlineData(ThinkingLevel.Max, true, "max")]
     public async Task UnslothDesktopMapsThinkingSettings(ThinkingLevel level, bool enabled, string effort)
     {
@@ -372,6 +436,28 @@ public sealed class LlmTests
         Assert.Equal(effort, root.GetProperty("reasoning_effort").GetString());
         Assert.Contains("日本語を韓国語に翻訳", body);
         Assert.DoesNotContain("\\u65e5", body, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData(ThinkingLevel.Default, null)]
+    [InlineData(ThinkingLevel.Minimal, "minimal")]
+    [InlineData(ThinkingLevel.XHigh, "xhigh")]
+    [InlineData(ThinkingLevel.Max, "max")]
+    public async Task OpenAiCompatibleProviderForwardsThinkingLevelWithoutClamping(ThinkingLevel level, string? effort)
+    {
+        string? body = null;
+        using var http = new HttpClient(new CaptureHandler(async request =>
+        {
+            body = await request.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"done\"}}]}") };
+        }));
+        using var provider = new OllamaCloudProvider("test-key", http);
+
+        await provider.GenerateAsync("model", "system", "user", new LlmGenerationOptions(level));
+
+        using var document = System.Text.Json.JsonDocument.Parse(body!);
+        if (effort is null) Assert.False(document.RootElement.TryGetProperty("reasoning_effort", out _));
+        else Assert.Equal(effort, document.RootElement.GetProperty("reasoning_effort").GetString());
     }
 
     private static System.Text.Json.JsonDocument ParseTranslationPayload(string prompt)

@@ -45,7 +45,8 @@ public sealed partial class SettingsWindow : Window
     public Array AsrDevices { get; } = new[] { AsrDevice.Auto, AsrDevice.Cpu };
     public Array Precisions { get; } = new[] { AsrPrecision.Auto };
     public IReadOnlyList<AsrModelDefinition> AsrModels { get; } = AsrModelCatalog.Models;
-    public Array ThinkingLevels { get; } = Enum.GetValues<ThinkingLevel>();
+    // UI order only; the enum order keeps the persisted numeric values stable.
+    public ThinkingLevel[] ThinkingLevels { get; } = [ThinkingLevel.Default, ThinkingLevel.Off, ThinkingLevel.Minimal, ThinkingLevel.Low, ThinkingLevel.Medium, ThinkingLevel.High, ThinkingLevel.XHigh, ThinkingLevel.Max];
     public IReadOnlyList<FileAssociationOption> AssociationOptions { get; } = WindowsFileAssociationService.SupportedExtensions.Select(extension => new FileAssociationOption(extension)).ToArray();
     public string[] Providers { get; } = ["Unsloth Desktop", "Ollama", "LM Studio", "Google", "OllamaCloud", "OpenCodeGo", "OpenCodeZen"];
     public string GeneralHeading { get; } = L("GeneralExpander.Header");
@@ -429,7 +430,7 @@ public sealed partial class SettingsWindow : Window
         ApiKeyBox.Password = provider is null ? string.Empty : _credentials.Read(CredentialIdentifier.ForLlm(provider))?.Secret
             ?? (provider == "Unsloth Desktop" ? _credentials.Read(CredentialIdentifier.ForLlm("Unsloth"))?.Secret : null)
             ?? string.Empty;
-        ThinkingCombo.IsEnabled = provider is "Unsloth Desktop" or "Google" or "OllamaCloud" or "OpenCodeGo" or "OpenCodeZen";
+        ThinkingCombo.IsEnabled = provider is "Unsloth Desktop" or "Google" or "Ollama" or "OllamaCloud" or "OpenCodeGo" or "OpenCodeZen";
     }
 
     private async void OnInstallAsrClick(object sender, RoutedEventArgs e)

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Threading.Channels;
 using AIMediaWorker.Llm;
+using AIMediaWorker.Localization;
 using AIMediaWorker.Settings;
 using AIMediaWorker.Subtitle;
 
@@ -28,18 +29,18 @@ internal sealed record CrispAsrLiveTranslateOptions(
         var runtimeDirectory = AsrRuntimePaths.GetCrispAsrRuntimeDirectory(anchor);
         if (!File.Exists(Path.Combine(runtimeDirectory, "crispasr.dll")))
             throw new AsrWorkerException("CRISPASR_RUNTIME_MISSING",
-                Localization.LocalizationService.Get("CrispAsrLiveRuntimeMissingMessage"));
+                UserMessageSource.Get("CrispAsrLiveRuntimeMissingMessage"));
 
         var modelsDirectory = AsrRuntimePaths.GetModelsDirectory(anchor);
         var asrModel = Path.Combine(modelsDirectory, AsrModelCatalog.Resolve(settings.Asr.ModelId).FileName);
         if (!File.Exists(asrModel) || new FileInfo(asrModel).Length == 0)
             throw new AsrWorkerException("ASR_MODEL_NOT_FOUND",
-                Localization.LocalizationService.Get("CrispAsrLiveModelMissingMessage"));
+                UserMessageSource.Get("CrispAsrLiveModelMissingMessage"));
 
         var translationModel = AsrRuntimePaths.GetTranslationModelPath(anchor);
         if (!File.Exists(translationModel) || new FileInfo(translationModel).Length == 0)
             throw new AsrWorkerException("TRANSLATION_MODEL_NOT_FOUND",
-                Localization.LocalizationService.Get("CrispAsrLiveTranslationModelMissingMessage"));
+                UserMessageSource.Get("CrispAsrLiveTranslationModelMissingMessage"));
 
         var aligner = Path.Combine(modelsDirectory, AsrRuntimePaths.AlignerModelFileName);
         var sourceLanguage = string.IsNullOrWhiteSpace(settings.Asr.Language) ? "auto" : settings.Asr.Language.Trim();

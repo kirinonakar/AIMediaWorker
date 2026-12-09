@@ -28,11 +28,23 @@ public static class LocalizationService
         ResourceContext.SetGlobalQualifierValue("Language", tag);
     }
 
-    public static string Get(string key)
+    // Shared projects (AIMediaWorker.Core) cannot use the WinUI resource stack, so they read
+    // their user-facing text through UserMessageSource and this resolver.
+    static LocalizationService() => UserMessageSource.Resolver = ResolveResource;
+
+    public static string Get(string key) => UserMessageSource.Get(key);
+
+    private static string? ResolveResource(string key)
     {
-        var resourcePath = key.Replace('.', '/');
-        var value = ResourceManager.Current.MainResourceMap.GetValue($"Resources/{resourcePath}", ResourceContext.GetForViewIndependentUse());
-        return value?.ValueAsString ?? key;
+        try
+        {
+            var resourcePath = key.Replace('.', '/');
+            return ResourceManager.Current.MainResourceMap.GetValue($"Resources/{resourcePath}", ResourceContext.GetForViewIndependentUse())?.ValueAsString;
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private static string GetSystemLanguage()

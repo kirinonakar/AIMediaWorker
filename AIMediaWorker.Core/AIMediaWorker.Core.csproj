@@ -21,6 +21,7 @@
              Link="Asr\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Include="..\AIMediaWorker\Waveform\**\*.cs" Link="Waveform\%(RecursiveDir)%(Filename)%(Extension)" />
     <Compile Include="..\AIMediaWorker\Llm\**\*.cs" Link="Llm\%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="..\AIMediaWorker\Localization\UserMessageSource.cs" Link="Localization\UserMessageSource.cs" />
     <Compile Include="..\AIMediaWorker\Capture\OcrTextPostProcessor.cs" Link="Capture\OcrTextPostProcessor.cs" />
     <Compile Include="..\AIMediaWorker\Capture\OcrImagePreprocessor.cs" Link="Capture\OcrImagePreprocessor.cs" />
     <Compile Include="..\AIMediaWorker\Capture\OcrClipboardFormatter.cs" Link="Capture\OcrClipboardFormatter.cs" />

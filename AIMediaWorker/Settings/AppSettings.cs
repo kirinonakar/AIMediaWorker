@@ -8,7 +8,8 @@ public enum AppTheme { System, Light, Dark }
 public enum AppLanguage { Default, English, Korean, Japanese }
 public enum AsrDevice { Auto, Cpu, Cuda }
 public enum AsrPrecision { Auto, Float32, Float16, BFloat16, Int8 }
-public enum ThinkingLevel { Default, Off, Low, Medium, High, XHigh, Max }
+// Values are persisted in settings.json, so new members are only ever appended.
+public enum ThinkingLevel { Default, Off, Low, Medium, High, XHigh, Max, Minimal }
 // LocalLlm transcribes with the loaded ASR model and translates its cues with
 // a text LLM, CrispAsrLiveTranslate runs CrispASR's streaming
 // recognition + Hy-MT3 translation pipeline, and GeminiLiveTranslate streams
