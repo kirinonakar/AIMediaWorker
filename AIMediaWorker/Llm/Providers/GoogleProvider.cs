@@ -113,8 +113,16 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
 
     public Settings.ThinkingLevel ResolveThinkingLevel(string model, Settings.ThinkingLevel level)
     {
-        // Gemini 2.5 uses thinking budgets rather than the level ladder, and Default leaves the choice to the server.
-        if (level == Settings.ThinkingLevel.Default || model.Contains("gemini-2.5", StringComparison.OrdinalIgnoreCase)) return level;
+        // Default leaves the level choice to the server.
+        if (level == Settings.ThinkingLevel.Default) return level;
+        if (model.Contains("gemini-2.5", StringComparison.OrdinalIgnoreCase))
+        {
+            // Gemini 2.5 uses budgets: Pro keeps a large server default when the config is omitted, and the
+            // 8,192 medium budget already needs the high-level output allowance.
+            if (model.Contains("pro", StringComparison.OrdinalIgnoreCase) && (level is Settings.ThinkingLevel.Off or Settings.ThinkingLevel.Minimal))
+                return Settings.ThinkingLevel.High;
+            return level == Settings.ThinkingLevel.Medium ? Settings.ThinkingLevel.High : level;
+        }
         if (NearestSupportedLevel(model, level) is not { } nearest) return level;
         return nearest switch
         {
@@ -152,7 +160,7 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
         if (model.Contains("gemma", StringComparison.OrdinalIgnoreCase))
         {
             // Gemma toggles thinking only: "minimal" disables it and "high" enables it. Gemma 3 has no thinking mode.
-            if (!model.Contains("gemma-4", StringComparison.OrdinalIgnoreCase)) return null;
+            if (!IsGemma4(model)) return null;
             return new JsonObject { ["thinkingLevel"] = ClosestThinkingLevel(model, level) };
         }
         if (model.Contains("gemini-2.5", StringComparison.OrdinalIgnoreCase))
@@ -199,8 +207,14 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
     private static int[] SupportedThinkingLevels(string model)
     {
         var name = model.ToLowerInvariant();
-        if (name.Contains("gemma")) return name.Contains("gemma-4") ? [0, 3] : [];
-        if (name.Contains("gemini-4")) return name.Contains("-carbon") || name.Contains("-argon") ? [1, 2, 3] : [1, 2, 3, 4];
+        if (name.Contains("gemma")) return IsGemma4(name) ? [0, 3] : [];
+        if (name.Contains("gemini-4"))
+        {
+            if (name.Contains("-carbon") || name.Contains("-argon")) return [1, 2, 3];
+            if (name.Contains("-neon") || name.Contains("-hydrogen")) return [1, 2, 3, 4];
+            // Unconfirmed Gemini 4 variants stay on low..high until their documented range is known.
+            return [1, 2, 3];
+        }
         if (name.Contains("nano-banana")) return [0, 2, 3];
         if (!name.Contains("gemini-3")) return [];
         if (name.Contains("flash-lite-image")) return [0, 3];
@@ -209,6 +223,11 @@ public sealed class GoogleProvider : ILlmProvider, IDisposable
         if (name.Contains("3.8-flash") || name.Contains("3.7-flash")) return [1, 2, 3];
         return [0, 1, 2, 3];
     }
+
+    // Model ids sometimes use "gemma4" without the dash, so accept both spellings.
+    private static bool IsGemma4(string model) =>
+        model.Contains("gemma-4", StringComparison.OrdinalIgnoreCase) || model.Contains("gemma4", StringComparison.OrdinalIgnoreCase);
+
     private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
         HttpResponseMessage response;

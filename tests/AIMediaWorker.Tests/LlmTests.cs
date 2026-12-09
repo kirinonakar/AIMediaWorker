@@ -105,8 +105,11 @@ public sealed class LlmTests
     [InlineData("gemini-4-hydrogen", ThinkingLevel.Off, "low")]
     [InlineData("gemini-4-carbon", ThinkingLevel.Max, "high")]
     [InlineData("gemini-4-carbon", ThinkingLevel.Minimal, "low")]
+    [InlineData("gemini-4-neon", ThinkingLevel.XHigh, "xhigh")]
+    [InlineData("gemini-4-flash", ThinkingLevel.XHigh, "high")]
     [InlineData("gemma-4-31b-it", ThinkingLevel.Off, "minimal")]
     [InlineData("gemma-4-31b-it", ThinkingLevel.Minimal, "minimal")]
+    [InlineData("gemma4-31b-it", ThinkingLevel.Minimal, "minimal")]
     [InlineData("gemma-4-26b-a4b-it", ThinkingLevel.Low, "minimal")]
     [InlineData("gemma-4-31b-it", ThinkingLevel.High, "high")]
     public async Task GoogleMapsThinkingLevelToLevelsSupportedByModel(string model, ThinkingLevel level, string wireLevel)
@@ -416,7 +419,58 @@ public sealed class LlmTests
 
         using var document = System.Text.Json.JsonDocument.Parse(body!);
         Assert.Equal("번역", translated);
-        Assert.Equal(4_096, document.RootElement.GetProperty("generationConfig").GetProperty("maxOutputTokens").GetInt32());
+        Assert.Equal(8_192, document.RootElement.GetProperty("generationConfig").GetProperty("maxOutputTokens").GetInt32());
+    }
+
+    [Theory]
+    [InlineData(ThinkingLevel.Default, 8_192)]
+    [InlineData(ThinkingLevel.Off, 512)]
+    [InlineData(ThinkingLevel.Minimal, 512)]
+    [InlineData(ThinkingLevel.Low, 2_048)]
+    [InlineData(ThinkingLevel.Medium, 4_096)]
+    [InlineData(ThinkingLevel.High, 8_192)]
+    [InlineData(ThinkingLevel.XHigh, 16_384)]
+    [InlineData(ThinkingLevel.Max, 16_384)]
+    public async Task LiveTranslationSizesOutputBudgetByAppliedLevel(ThinkingLevel level, int expected)
+    {
+        string? body = null;
+        using var http = new HttpClient(new CaptureHandler(async request =>
+        {
+            body = await request.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("data: {\"choices\":[{\"delta\":{\"content\":\"번역\"}}]}\n\n")
+            };
+        }));
+        using var provider = new OllamaCloudProvider("test-key", http);
+
+        await new LlmService(provider, "model", level).TranslateLiveAsync("hello", "", "", "Korean");
+
+        using var document = System.Text.Json.JsonDocument.Parse(body!);
+        Assert.Equal(expected, document.RootElement.GetProperty("max_tokens").GetInt32());
+    }
+
+    [Fact]
+    public async Task LiveTranslationBudgetsGemini25ProServerDefaultReasoning()
+    {
+        string? body = null;
+        using var http = new HttpClient(new CaptureHandler(async request =>
+        {
+            body = await request.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"번역\"}]}}]}\n\n")
+            };
+        }));
+        using var provider = new GoogleProvider("test-key", http);
+
+        await new LlmService(provider, "gemini-2.5-pro", ThinkingLevel.Off)
+            .TranslateLiveAsync("hello", "", "", "Korean");
+
+        using var document = System.Text.Json.JsonDocument.Parse(body!);
+        var generation = document.RootElement.GetProperty("generationConfig");
+        Assert.False(generation.TryGetProperty("thinkingConfig", out _));
+        Assert.Equal(8_192, generation.GetProperty("maxOutputTokens").GetInt32());
     }
 
     [Fact]
@@ -515,8 +569,10 @@ public sealed class LlmTests
         else Assert.Equal(effort, document.RootElement.GetProperty("reasoning_effort").GetString());
     }
 
-    [Fact]
-    public async Task UnslothDisablesGemmaThinkingForMinimal()
+    [Theory]
+    [InlineData("gemma-4-31b-it")]
+    [InlineData("gemma4-31b-it")]
+    public async Task UnslothDisablesGemmaThinkingForMinimal(string model)
     {
         string? body = null;
         using var http = new HttpClient(new CaptureHandler(async request =>
@@ -526,7 +582,7 @@ public sealed class LlmTests
         }));
         using var provider = new UnslothProvider(httpClient: http);
 
-        await provider.GenerateAsync("gemma-4-31b-it", "system", "user", new LlmGenerationOptions(ThinkingLevel.Minimal));
+        await provider.GenerateAsync(model, "system", "user", new LlmGenerationOptions(ThinkingLevel.Minimal));
 
         using var document = System.Text.Json.JsonDocument.Parse(body!);
         Assert.False(document.RootElement.GetProperty("enable_thinking").GetBoolean());
