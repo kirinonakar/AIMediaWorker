@@ -7,7 +7,8 @@ public sealed record LiveCaptionUpdate(
     string CommittedText,
     string CommittedDelta,
     string UnstableText,
-    bool IsFinal);
+    bool IsFinal,
+    bool IsFlush = false);
 
 /// <summary>
 /// Turns overlapping rolling-window ASR results into one continuous transcript.
@@ -54,6 +55,7 @@ public sealed class LiveCaptionStabilizer
         var segments = result.Segments ?? (result.Segment is { } segment ? new[] { segment } : Array.Empty<AsrSegment>());
         var units = CreateTimedUnits(segments);
         var isFinal = string.Equals(result.Event, "final", StringComparison.OrdinalIgnoreCase);
+        var isFlush = string.Equals(result.Event, "flush", StringComparison.OrdinalIgnoreCase);
 
         if (units.Count > 0)
         {
@@ -84,21 +86,26 @@ public sealed class LiveCaptionStabilizer
             ProvisionalText = Join(units
                 .Where(unit => unit.EndMicroseconds > _confirmedUntilMicroseconds)
                 .Select(unit => unit.Text));
-            if (isFinal)
+            if (isFinal || isFlush)
             {
                 AppendConfirmed(ProvisionalText);
                 ProvisionalText = string.Empty;
                 _confirmedUntilMicroseconds = Math.Max(_confirmedUntilMicroseconds, newestEnd);
+                _lastConfirmedTimedText = Normalize(newestUnit.Text);
+                if (isFlush) _previousWindowText = string.Empty;
             }
         }
         else
         {
-            UpdateFromText(result.Text ?? result.Segment?.Text ?? string.Empty, isFinal);
+            var text = result.Text ?? result.Segment?.Text ?? string.Empty;
+            if ((isFinal || isFlush) && string.IsNullOrWhiteSpace(text))
+                return CommitProvisional(isFinal, isFlush);
+            UpdateFromText(text, isFinal, isFlush);
         }
 
         var confirmed = ConfirmedText;
         var delta = GetAppendedText(previouslyConfirmed, confirmed);
-        return new LiveCaptionUpdate(DisplayText, confirmed, delta, ProvisionalText, isFinal);
+        return new LiveCaptionUpdate(DisplayText, confirmed, delta, ProvisionalText, isFinal, isFlush);
     }
 
     /// <summary>
@@ -108,6 +115,9 @@ public sealed class LiveCaptionStabilizer
     /// translation channel.
     /// </summary>
     public LiveCaptionUpdate Flush()
+        => CommitProvisional(isFinal: false, isFlush: true);
+
+    private LiveCaptionUpdate CommitProvisional(bool isFinal, bool isFlush)
     {
         var previouslyConfirmed = ConfirmedText;
         if (ProvisionalText.Length > 0) AppendConfirmed(ProvisionalText);
@@ -121,7 +131,7 @@ public sealed class LiveCaptionStabilizer
 
         var confirmed = ConfirmedText;
         return new LiveCaptionUpdate(confirmed, confirmed,
-            GetAppendedText(previouslyConfirmed, confirmed), string.Empty, IsFinal: false);
+            GetAppendedText(previouslyConfirmed, confirmed), string.Empty, isFinal, isFlush);
     }
 
     public void Reset()
@@ -135,7 +145,7 @@ public sealed class LiveCaptionStabilizer
         ProvisionalText = string.Empty;
     }
 
-    private void UpdateFromText(string text, bool isFinal)
+    private void UpdateFromText(string text, bool isFinal, bool isFlush)
     {
         var current = Normalize(text);
         if (current.Length == 0) return;
@@ -148,10 +158,11 @@ public sealed class LiveCaptionStabilizer
 
         ProvisionalText = current;
         _previousWindowText = current;
-        if (isFinal)
+        if (isFinal || isFlush)
         {
             AppendConfirmed(current);
             ProvisionalText = string.Empty;
+            if (isFlush) _previousWindowText = string.Empty;
         }
     }
 

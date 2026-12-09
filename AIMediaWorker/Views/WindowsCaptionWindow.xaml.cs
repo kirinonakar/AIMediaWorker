@@ -278,19 +278,21 @@ public sealed partial class WindowsCaptionWindow : Window
     {
         var update = _captionStabilizer.UpdateState(result);
         var text = NormalizeHistoryText(update.DisplayText);
-        if (string.IsNullOrWhiteSpace(text)) return;
-        var captionChanged = UpdateCaptionSentences(text, result.Segments, out var displayAdvanced);
-        if (captionChanged) UpdateCaptionFontSize();
-        if (!_translating) return;
-        if (displayAdvanced)
+        if (!string.IsNullOrWhiteSpace(text))
         {
-            // Keep pending and displayed translations intact. This revision is
-            // only a signal to replace the display after the next translation
-            // actually arrives; clearing here loses committed ASR text and
-            // leaves the caption area blank while the provider is responding.
-            _translationDisplayRevision++;
+            var captionChanged = UpdateCaptionSentences(text, result.Segments, out var displayAdvanced);
+            if (captionChanged) UpdateCaptionFontSize();
+            if (_translating && displayAdvanced)
+            {
+                // Keep pending and displayed translations intact. This revision is
+                // only a signal to replace the display after the next translation
+                // actually arrives; clearing here loses committed ASR text and
+                // leaves the caption area blank while the provider is responding.
+                _translationDisplayRevision++;
+            }
         }
-        QueueStableTranslation(update.CommittedDelta, update.IsFinal);
+        if (!_translating) return;
+        QueueStableTranslation(update.CommittedDelta, update.IsFinal || update.IsFlush);
     });
 
     private async Task StartGeminiCaptionsAsync()

@@ -18,6 +18,7 @@ Libs/
 asr-worker/models/
 asr-worker/runtime/
 asr-worker
+tmp/
 
 # User-specific files (MonoDevelop/Xamarin Studio)
 *.userprefs

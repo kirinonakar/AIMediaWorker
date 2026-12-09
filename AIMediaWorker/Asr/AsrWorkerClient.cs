@@ -14,8 +14,15 @@ public sealed class AsrWorkerClient : IAsrEngine
 {
     private const int SampleRate = 16_000;
     private const int LiveDecodeIntervalSamples = SampleRate;
+    private const int LiveSilenceSamples = SampleRate * 8 / 10;
+    private const long LivePacketIdleMicroseconds = 800_000;
+    private const long LiveWordGapMicroseconds = 1_000_000;
+    private const long LiveWordIdleMicroseconds = 1_500_000;
+    private static readonly TimeSpan LiveFlushPollInterval = TimeSpan.FromMilliseconds(200);
     private readonly object _lifecycleLock = new();
+    private readonly object _liveMonitorLock = new();
     private readonly SemaphoreSlim _inferenceLock = new(1, 1);
+    private readonly CancellationTokenSource _liveMonitorCancellation = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _requests = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LiveStream> _streams = new(StringComparer.Ordinal);
     private nint _session;
@@ -23,6 +30,7 @@ public sealed class AsrWorkerClient : IAsrEngine
     private string? _modelPath;
     private string? _alignerPath;
     private string _device = "auto";
+    private Task? _liveMonitorTask;
     private bool _disposed;
 
     public AsrWorkerState State { get; private set; } = AsrWorkerState.NotStarted;
@@ -279,6 +287,7 @@ public sealed class AsrWorkerClient : IAsrEngine
         var streamId = $"stream-{Guid.NewGuid():N}";
         if (!_streams.TryAdd(streamId, new LiveStream(streamId, language)))
             throw new InvalidOperationException($"Duplicate ASR stream id: {streamId}");
+        EnsureLiveMonitor();
         SetState(AsrWorkerState.Busy);
         return Task.FromResult(streamId);
     }
@@ -291,10 +300,16 @@ public sealed class AsrWorkerClient : IAsrEngine
 
         await stream.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         float[]? snapshot = null;
+        long windowStart = 0;
         try
         {
             stream.Append(pcm16.Span);
-            if (AsrSpeechDetector.HasSpeech(pcm16.Span)) stream.PendingSpeech = true;
+            stream.LastAudioTimestamp = Stopwatch.GetTimestamp();
+            if (AsrSpeechDetector.HasSpeech(pcm16.Span))
+            {
+                stream.PendingSpeech = true;
+                stream.LastSpeechSample = stream.WindowStartSample + stream.SampleCount;
+            }
             // Do not advance LastDecodedSampleCount for silent audio. The next
             // speech then decodes immediately instead of waiting for another
             // full interval, while sustained silence stops consuming inference.
@@ -302,6 +317,7 @@ public sealed class AsrWorkerClient : IAsrEngine
                 stream.SampleCount - stream.LastDecodedSampleCount >= LiveDecodeIntervalSamples)
             {
                 snapshot = stream.Samples.ToArray();
+                windowStart = stream.WindowStartSample;
                 stream.LastDecodedSampleCount = stream.SampleCount;
                 stream.PendingSpeech = false;
             }
@@ -311,22 +327,43 @@ public sealed class AsrWorkerClient : IAsrEngine
             stream.Gate.Release();
         }
 
-        if (snapshot is not null) await EmitLiveResultAsync(stream, snapshot, stream.WindowStartSample, "partial", cancellationToken).ConfigureAwait(false);
+        if (snapshot is null) return;
+        await stream.DecodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await EmitLiveResultAsync(stream, snapshot, windowStart, "partial", cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            stream.LastDecodeCompletedTimestamp = Stopwatch.GetTimestamp();
+            stream.DecodeGate.Release();
+        }
     }
 
     public async Task StopStreamingAsync(string streamId, CancellationToken cancellationToken = default)
     {
         if (!_streams.TryGetValue(streamId, out var stream)) return;
-        await stream.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await stream.DecodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (stream.SampleCount > 0)
-                await EmitLiveResultAsync(stream, stream.Samples.ToArray(), stream.WindowStartSample, "final", cancellationToken).ConfigureAwait(false);
+            if (!_streams.TryGetValue(streamId, out var active) || !ReferenceEquals(active, stream)) return;
+            stream.Closed = true;
+            await stream.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (stream.SampleCount > 0)
+                    await EmitLiveResultAsync(stream, stream.Samples.ToArray(), stream.WindowStartSample,
+                        "final", cancellationToken, emitWhenEmpty: true).ConfigureAwait(false);
+            }
+            finally
+            {
+                stream.Gate.Release();
+            }
         }
         finally
         {
             _streams.TryRemove(streamId, out _);
-            stream.Gate.Release();
+            stream.DecodeGate.Release();
             if (_streams.IsEmpty && State != AsrWorkerState.Failed) SetState(AsrWorkerState.Ready);
         }
     }
@@ -347,6 +384,7 @@ public sealed class AsrWorkerClient : IAsrEngine
                 _session = 0;
             }
             CrispAsrNative.CloseSession(session);
+            foreach (var stream in _streams.Values) stream.Closed = true;
             _streams.Clear();
         }
         finally
@@ -360,12 +398,20 @@ public sealed class AsrWorkerClient : IAsrEngine
     public async ValueTask DisposeAsync()
     {
         if (_disposed) return;
+        _liveMonitorCancellation.Cancel();
+        var monitor = _liveMonitorTask;
+        if (monitor is not null)
+        {
+            try { await monitor.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+        }
+        _liveMonitorTask = null;
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         try { await ShutdownAsync(cancellation.Token).ConfigureAwait(false); } catch { }
         _disposed = true;
         foreach (var request in _requests.Values) request.Dispose();
         _requests.Clear();
         _inferenceLock.Dispose();
+        _liveMonitorCancellation.Dispose();
         GC.SuppressFinalize(this);
     }
 
@@ -405,11 +451,27 @@ public sealed class AsrWorkerClient : IAsrEngine
         }
     }
 
-    private async Task EmitLiveResultAsync(LiveStream stream, float[] samples, long windowStartSample, string eventName, CancellationToken cancellationToken)
+    private async Task EmitLiveResultAsync(LiveStream stream, float[] samples, long windowStartSample,
+        string eventName, CancellationToken cancellationToken, bool emitWhenEmpty = false)
     {
-        var segments = await TranscribeChunkAsync(samples, 0, SamplesToMicroseconds(windowStartSample), stream.Language, cancellationToken).ConfigureAwait(false);
+        IReadOnlyList<AsrSegment> segments = samples.Length == 0
+            ? []
+            : await TranscribeChunkAsync(samples, 0, SamplesToMicroseconds(windowStartSample),
+                stream.Language, cancellationToken).ConfigureAwait(false);
         var text = SubtitleTextFlow.Join(segments.Select(segment => segment.Text));
-        if (text.Length == 0) return;
+        if (segments.Count > 0)
+        {
+            var end = segments.Max(segment => segment.EndMicroseconds);
+            if (end > stream.LastResultEndMicroseconds)
+            {
+                stream.LastResultEndMicroseconds = end;
+                stream.LastNewWordTimestamp = Stopwatch.GetTimestamp();
+                if (!string.Equals(eventName, "flush", StringComparison.OrdinalIgnoreCase))
+                    stream.Flushed = false;
+            }
+        }
+
+        if (text.Length == 0 && !emitWhenEmpty) return;
 
         var result = new AsrEvent
         {
@@ -420,6 +482,120 @@ public sealed class AsrWorkerClient : IAsrEngine
             Segments = segments
         };
         LiveResultReceived?.Invoke(this, result);
+    }
+
+    /// <summary>
+    /// Performs the final decode of any speech that has not reached the normal
+    /// decode interval, then emits a flush event. The stabilizer commits its
+    /// provisional tail; the stream itself stays open.
+    /// </summary>
+    private async Task FlushLiveAsync(LiveStream stream, CancellationToken cancellationToken)
+    {
+        if (stream.Closed) return;
+        await stream.DecodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (stream.Closed || stream.Flushed) return;
+            float[] samples = [];
+            long windowStart = 0;
+            long snapshotEndSample = 0;
+            var needsDecode = false;
+            await stream.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (!ShouldFlush(stream, ignoreDecodeGate: true)) return;
+                windowStart = stream.WindowStartSample;
+                needsDecode = stream.PendingSpeech;
+                if (needsDecode)
+                {
+                    samples = stream.Samples.ToArray();
+                    snapshotEndSample = windowStart + samples.Length;
+                }
+            }
+            finally
+            {
+                stream.Gate.Release();
+            }
+
+            await EmitLiveResultAsync(stream, samples, windowStart, "flush", cancellationToken,
+                emitWhenEmpty: true).ConfigureAwait(false);
+            stream.LastDecodeCompletedTimestamp = Stopwatch.GetTimestamp();
+
+            await stream.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
+            {
+                if (needsDecode)
+                {
+                    var covered = (int)Math.Clamp(snapshotEndSample - stream.WindowStartSample, 0, stream.SampleCount);
+                    stream.LastDecodedSampleCount = Math.Max(stream.LastDecodedSampleCount, covered);
+                    if (stream.LastSpeechSample <= snapshotEndSample) stream.PendingSpeech = false;
+                }
+            }
+            finally
+            {
+                stream.Gate.Release();
+            }
+            stream.Flushed = true;
+        }
+        finally
+        {
+            stream.DecodeGate.Release();
+        }
+    }
+
+    private async Task MonitorLiveStreamsAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(LiveFlushPollInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                foreach (var stream in _streams.Values)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!_streams.TryGetValue(stream.Id, out var active) || !ReferenceEquals(active, stream))
+                        continue;
+                    if (!ShouldFlush(stream)) continue;
+                    try
+                    {
+                        await FlushLiveAsync(stream, cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception exception)
+                    {
+                        WorkerLog?.Invoke(this, $"CrispASR live flush fallback: {exception.Message}");
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        {
+            WorkerLog?.Invoke(this, $"CrispASR live monitor fallback: {exception.Message}");
+        }
+    }
+
+    private static bool ShouldFlush(LiveStream stream, bool ignoreDecodeGate = false)
+    {
+        if (stream.Closed || stream.Flushed) return false;
+        if (!ignoreDecodeGate && stream.DecodeGate.CurrentCount == 0) return false;
+        if (stream.LastResultEndMicroseconds < 0 || stream.SampleCount == 0) return false;
+
+        var now = Stopwatch.GetTimestamp();
+        var packetIdleMicroseconds = (now - stream.LastAudioTimestamp) * 1_000_000L / Stopwatch.Frequency;
+        var decodeIdleMicroseconds = (now - stream.LastDecodeCompletedTimestamp) * 1_000_000L / Stopwatch.Frequency;
+        var newWordIdleMicroseconds = (now - stream.LastNewWordTimestamp) * 1_000_000L / Stopwatch.Frequency;
+        var windowEndSample = stream.WindowStartSample + stream.SampleCount;
+        var silenceSamples = windowEndSample - stream.LastSpeechSample;
+        var wordGapMicroseconds = SamplesToMicroseconds(windowEndSample) - stream.LastResultEndMicroseconds;
+        return silenceSamples >= LiveSilenceSamples ||
+               (packetIdleMicroseconds >= LivePacketIdleMicroseconds &&
+                decodeIdleMicroseconds >= LivePacketIdleMicroseconds) ||
+               (wordGapMicroseconds >= LiveWordGapMicroseconds &&
+                newWordIdleMicroseconds >= LiveWordIdleMicroseconds);
     }
 
     internal static IReadOnlyList<AsrSegment> MapSegments(
@@ -545,11 +721,11 @@ public sealed class AsrWorkerClient : IAsrEngine
 
     private const int FileChunkSilenceWindowSamples = SampleRate / 10;
     private const int FileChunkSilenceSearchSamples = SampleRate * 2;
-    private const double FileChunkSilenceRms = 0.004;
-
     /// <summary>
-    /// Collects decoded audio into fixed-size file chunks, but prefers a quiet
-    /// 100 ms window near the limit so a word is not cut at the 30 s boundary.
+    /// Collects decoded audio into fixed-size file chunks, but splits at the
+    /// quietest 100 ms window near the limit so a word is not cut at the 30 s
+    /// boundary. Even during continuous speech this selects the least energetic
+    /// point instead of always cutting at the exact limit.
     /// </summary>
     private static async IAsyncEnumerable<float[]> ReadFileChunksAsync(
         IAsyncEnumerable<float[]> decoded, int chunkSamples,
@@ -575,7 +751,9 @@ public sealed class AsrWorkerClient : IAsrEngine
     {
         var window = FileChunkSilenceWindowSamples;
         var minimumEnd = Math.Max(window, preferredEnd - FileChunkSilenceSearchSamples);
-        for (var start = preferredEnd - window; start >= minimumEnd; start -= window / 4)
+        var bestStart = preferredEnd - window;
+        var bestRms = double.MaxValue;
+        for (var start = bestStart; start >= minimumEnd; start -= window / 4)
         {
             double sum = 0;
             for (var index = 0; index < window; index++)
@@ -583,18 +761,29 @@ public sealed class AsrWorkerClient : IAsrEngine
                 var sample = samples[start + index];
                 sum += sample * sample;
             }
-            // Cut in the middle of a quiet window; the following chunk starts
-            // in silence, so the recogniser never has to split a word there.
-            if (Math.Sqrt(sum / window) <= FileChunkSilenceRms)
-                return start + window / 2;
+            var rms = Math.Sqrt(sum / window);
+            if (rms < bestRms)
+            {
+                bestRms = rms;
+                bestStart = start;
+            }
         }
-        return preferredEnd;
+        return bestStart + window / 2;
     }
 
     // Keep ASR from consuming all CPU resources while mpv is decoding/rendering.
     // CrispASR creates native worker threads, so the limit must leave headroom for
     // playback (including AV1 decoding and NVIDIA VSR).
     private static int NativeThreadCount => Math.Clamp(Environment.ProcessorCount / 4, 1, 2);
+
+    private void EnsureLiveMonitor()
+    {
+        lock (_liveMonitorLock)
+        {
+            if (_liveMonitorTask is not null) return;
+            _liveMonitorTask = Task.Run(() => MonitorLiveStreamsAsync(_liveMonitorCancellation.Token));
+        }
+    }
 
     private void SetState(AsrWorkerState state)
     {
@@ -605,14 +794,63 @@ public sealed class AsrWorkerClient : IAsrEngine
 
     private sealed class LiveStream(string id, string language)
     {
+        private long _lastAudioTimestamp = Stopwatch.GetTimestamp();
+        private long _lastDecodeCompletedTimestamp = Stopwatch.GetTimestamp();
+        private long _lastNewWordTimestamp = Stopwatch.GetTimestamp();
+        private long _lastSpeechSample;
+        private long _lastResultEndMicroseconds = -1;
+        private long _windowStartSample;
+        private int _flushed;
+        private int _closed;
+
         public string Id { get; } = id;
         public string Language { get; } = language;
         public SemaphoreSlim Gate { get; } = new(1, 1);
+        public SemaphoreSlim DecodeGate { get; } = new(1, 1);
         public List<float> Samples { get; } = [];
         public int SampleCount => Samples.Count;
         public int LastDecodedSampleCount { get; set; }
         public bool PendingSpeech { get; set; }
-        public long WindowStartSample { get; private set; }
+        public long WindowStartSample
+        {
+            get => Volatile.Read(ref _windowStartSample);
+            private set => Volatile.Write(ref _windowStartSample, value);
+        }
+        public long LastAudioTimestamp
+        {
+            get => Volatile.Read(ref _lastAudioTimestamp);
+            set => Volatile.Write(ref _lastAudioTimestamp, value);
+        }
+        public long LastDecodeCompletedTimestamp
+        {
+            get => Volatile.Read(ref _lastDecodeCompletedTimestamp);
+            set => Volatile.Write(ref _lastDecodeCompletedTimestamp, value);
+        }
+        public long LastNewWordTimestamp
+        {
+            get => Volatile.Read(ref _lastNewWordTimestamp);
+            set => Volatile.Write(ref _lastNewWordTimestamp, value);
+        }
+        public long LastSpeechSample
+        {
+            get => Volatile.Read(ref _lastSpeechSample);
+            set => Volatile.Write(ref _lastSpeechSample, value);
+        }
+        public long LastResultEndMicroseconds
+        {
+            get => Volatile.Read(ref _lastResultEndMicroseconds);
+            set => Volatile.Write(ref _lastResultEndMicroseconds, value);
+        }
+        public bool Flushed
+        {
+            get => Volatile.Read(ref _flushed) != 0;
+            set => Volatile.Write(ref _flushed, value ? 1 : 0);
+        }
+        public bool Closed
+        {
+            get => Volatile.Read(ref _closed) != 0;
+            set => Volatile.Write(ref _closed, value ? 1 : 0);
+        }
 
         public void Append(ReadOnlySpan<byte> pcm16)
         {

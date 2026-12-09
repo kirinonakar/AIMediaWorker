@@ -73,8 +73,6 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
 {
     private const int SampleRate = 16_000;
     private const int MaximumOpenCharacters = 240;
-    private const long SilenceFlushMicroseconds = 800_000;
-    private static readonly TimeSpan FlushPollInterval = TimeSpan.FromMilliseconds(200);
     private readonly object _stateSync = new();
     private readonly CrispAsrLiveTranslateOptions _options;
     private readonly AsrWorkerClient _asr = new();
@@ -84,14 +82,12 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
     private readonly CancellationTokenSource _cancellation = new();
     private Task? _startTask;
     private Task? _translationTask;
-    private Task? _flushTask;
     private CrispAsrChatTranslator? _translator;
     private string? _streamId;
     private long _receivedSamples;
     private string _pendingText = string.Empty;
     private double _pendingEndSeconds;
     private double _latestEndSeconds;
-    private long _lastSpeechTimestamp;
     private int _sentenceId;
     private int _utteranceId;
     private bool _completed;
@@ -122,9 +118,7 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
             _options.RuntimeDirectory, _options.TranslationModelPath, _options.TargetLanguage),
             cancellationToken).ConfigureAwait(false);
         _streamId = await _asr.StartStreamingAsync(_options.SourceLanguage, cancellationToken).ConfigureAwait(false);
-        _lastSpeechTimestamp = Stopwatch.GetTimestamp();
         _translationTask = Task.Run(() => TranslateLoopAsync(_cancellation.Token), CancellationToken.None);
-        _flushTask = Task.Run(() => FlushSilenceLoopAsync(_cancellation.Token), CancellationToken.None);
     }
 
     /// <summary>Feeds 16 kHz mono PCM16 audio to the in-process recogniser.</summary>
@@ -135,10 +129,6 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
         var streamId = _streamId;
         if (streamId is null) return;
         Interlocked.Add(ref _receivedSamples, pcm16.Length / sizeof(short));
-        if (AsrSpeechDetector.HasSpeech(pcm16.Span))
-        {
-            lock (_stateSync) _lastSpeechTimestamp = Stopwatch.GetTimestamp();
-        }
         await _asr.PushAudioAsync(streamId, pcm16, cancellationToken).ConfigureAwait(false);
     }
 
@@ -185,6 +175,7 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
         }
         else _translations.Writer.TryComplete();
 
+        _translations.Writer.TryComplete();
         _completed = true;
         var translationTask = _translationTask;
         if (translationTask is not null)
@@ -213,11 +204,6 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
         }
 
         _translations.Writer.TryComplete();
-        var flushTask = _flushTask;
-        if (flushTask is not null)
-        {
-            try { await flushTask.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
-        }
         var translationTask = _translationTask;
         if (translationTask is not null)
         {
@@ -239,22 +225,24 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
                 return;
             }
 
+            var hasEnd = result.Segments is { Count: > 0 } || result.Segment?.EndMicroseconds is not null;
             var endMicroseconds = result.Segments is { Count: > 0 }
                 ? result.Segments.Max(segment => segment.EndMicroseconds)
                 : result.Segment?.EndMicroseconds
                   ?? Interlocked.Read(ref _receivedSamples) * 1_000_000L / SampleRate;
-            var endSeconds = Math.Max(0, endMicroseconds / 1_000_000d);
-            _latestEndSeconds = Math.Max(_latestEndSeconds, endSeconds);
+            var endSeconds = hasEnd ? Math.Max(0, endMicroseconds / 1_000_000d) : _latestEndSeconds;
+            if (hasEnd) _latestEndSeconds = Math.Max(_latestEndSeconds, endSeconds);
 
             // The provisional tail matches the rolling-window display: the capture
             // windows replace their interim line with it, while the playback
             // controller shows it as a draft caption.
             var draft = update.UnstableText.Trim();
-            if (!update.IsFinal && draft.Length > 0)
+            if (!update.IsFinal && !update.IsFlush && draft.Length > 0)
                 Raise(new CrispAsrLiveCaption(draft, string.Empty, false, endSeconds, 0, 0, _sentenceId + 1));
 
             AppendCommitted(update.CommittedDelta, endSeconds);
             if (update.IsFinal) CompleteTranslations();
+            else if (update.IsFlush) FlushPendingTranslation();
         }
     }
 
@@ -297,48 +285,6 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
             }
         }
         return false;
-    }
-
-    /// <summary>
-    /// Flushes the uncommitted tail after a pause without closing the
-    /// translation channel. Only the stream's final event completes it.
-    /// </summary>
-    private async Task FlushSilenceLoopAsync(CancellationToken cancellationToken)
-    {
-        using var timer = new PeriodicTimer(FlushPollInterval);
-        try
-        {
-            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
-            {
-                if (_completed || _completing) return;
-                FlushIfSilent();
-            }
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception exception) { Failed?.Invoke(this, exception); }
-    }
-
-    private void FlushIfSilent()
-    {
-        var now = Stopwatch.GetTimestamp();
-        lock (_stateSync)
-        {
-            if (_completed || _completing) return;
-            if (_stabilizer.ProvisionalText.Length == 0 && _pendingText.Length == 0) return;
-            var silentMicroseconds = (now - _lastSpeechTimestamp) * 1_000_000L / Stopwatch.Frequency;
-            if (silentMicroseconds < SilenceFlushMicroseconds) return;
-
-            LiveCaptionUpdate update;
-            try { update = _stabilizer.Flush(); }
-            catch (Exception exception)
-            {
-                Failed?.Invoke(this, exception);
-                return;
-            }
-
-            AppendCommitted(update.CommittedDelta, _latestEndSeconds);
-            FlushPendingTranslation();
-        }
     }
 
     private void CompleteTranslations()

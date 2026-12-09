@@ -19,6 +19,18 @@ public sealed class AsrStreamingTests
     }
 
     [Fact]
+    public void FileChunkBoundaryUsesQuietestPointNearTheLimit()
+    {
+        var samples = new float[30_000];
+        Array.Fill(samples, 0.1f);
+        Array.Clear(samples, 28_000, 2_000);
+
+        var boundary = AsrWorkerClient.FindFileChunkBoundary(samples, 30_000);
+
+        Assert.InRange(boundary, 28_000, 30_000);
+    }
+
+    [Fact]
     public async Task StreamingSeekFallbackDiscardsPrefixAcrossChunks()
     {
         float[] samples = [1, 2, 3, 4, 5, 6, 7];

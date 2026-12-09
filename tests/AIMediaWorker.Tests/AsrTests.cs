@@ -69,6 +69,7 @@ public sealed class AsrTests
         var flush = stabilizer.Flush();
 
         Assert.False(flush.IsFinal);
+        Assert.True(flush.IsFlush);
         Assert.Equal("I think this works", flush.DisplayText);
         Assert.Equal("this works", flush.CommittedDelta);
         Assert.Empty(flush.UnstableText);
@@ -80,6 +81,21 @@ public sealed class AsrTests
         Assert.Equal("very well.", next.CommittedDelta);
         Assert.Equal("and done.", next.UnstableText);
         Assert.Equal(1, CountOccurrences(next.DisplayText, "this works"));
+    }
+
+    [Fact]
+    public void LiveCaptionStabilizerFlushEventCommitsProvisionalOnEmptyResult()
+    {
+        var stabilizer = new LiveCaptionStabilizer(2_000_000);
+        stabilizer.UpdateState(LiveEvent("partial",
+            Word("hello", 500_000), Word("world", 1_500_000)));
+
+        var flush = stabilizer.UpdateState(new AsrEvent { Event = "flush" });
+
+        Assert.True(flush.IsFlush);
+        Assert.False(flush.IsFinal);
+        Assert.Equal("hello world", flush.CommittedDelta);
+        Assert.Empty(flush.UnstableText);
     }
 
     [Fact]
