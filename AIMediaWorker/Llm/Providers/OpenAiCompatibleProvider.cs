@@ -139,9 +139,26 @@ public class OpenAiCompatibleProvider : ILlmProvider, IDisposable
     protected virtual void ConfigureThinking(JsonObject body, LlmGenerationOptions options)
     {
         if (!Capabilities.SupportsThinkingLevel || options.ThinkingLevel == Settings.ThinkingLevel.Default) return;
+        if (options.ThinkingLevel == Settings.ThinkingLevel.Off)
+        {
+            // Ollama exposes disabling through its native think flag rather than reasoning_effort.
+            if (Id is "Ollama" or "OllamaCloud")
+            {
+                body["think"] = false;
+                return;
+            }
+            // DeepSeek's chat endpoint rejects reasoning_effort "none" and disables thinking with thinking.type.
+            if (body["model"]?.GetValue<string>()?.Contains("deepseek", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                body["thinking"] = new JsonObject { ["type"] = "disabled" };
+                return;
+            }
+            body["reasoning_effort"] = "none";
+            return;
+        }
         // Forward the requested effort unchanged: clamping silently ran models that accept xhigh or
         // max with less reasoning than requested. Unsupported values are left for the provider to reject.
-        body["reasoning_effort"] = options.ThinkingLevel == Settings.ThinkingLevel.Off ? "none" : options.ThinkingLevel.ToString().ToLowerInvariant();
+        body["reasoning_effort"] = options.ThinkingLevel.ToString().ToLowerInvariant();
     }
 
     protected HttpRequestMessage CreateRequest(HttpMethod method, string relativePath)
@@ -225,7 +242,7 @@ public sealed class OpenCodeGoProvider(string apiKey, HttpClient? httpClient = n
 
 public sealed class OllamaProvider(string? apiKey = null, Uri? baseUri = null, HttpClient? httpClient = null) : OpenAiCompatibleProvider(
     "Ollama", "Ollama", baseUri ?? new Uri("http://localhost:11434/v1/"), apiKey,
-    // /v1/chat/completions maps reasoning_effort to Ollama's native think setting.
+    // /v1/chat/completions takes reasoning_effort and Ollama's native think flag.
     new(true, true, true, true, true, true), httpClient);
 
 public sealed class LmStudioProvider(string? apiKey = null, Uri? baseUri = null, HttpClient? httpClient = null) : OpenAiCompatibleProvider(

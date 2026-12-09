@@ -570,6 +570,47 @@ public sealed class LlmTests
     }
 
     [Theory]
+    [InlineData(ThinkingLevel.Off, "disabled", null)]
+    [InlineData(ThinkingLevel.Max, null, "max")]
+    public async Task OpenCodeGoDeepSeekUsesThinkingTypeToDisableReasoning(ThinkingLevel level, string? thinkingType, string? effort)
+    {
+        string? body = null;
+        using var http = new HttpClient(new CaptureHandler(async request =>
+        {
+            body = await request.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"done\"}}]}") };
+        }));
+        using var provider = new OpenCodeGoProvider("test-key", http);
+
+        await provider.GenerateAsync("deepseek-chat", "system", "user", new LlmGenerationOptions(level));
+
+        using var document = System.Text.Json.JsonDocument.Parse(body!);
+        var root = document.RootElement;
+        if (thinkingType is null) Assert.False(root.TryGetProperty("thinking", out _));
+        else Assert.Equal(thinkingType, root.GetProperty("thinking").GetProperty("type").GetString());
+        if (effort is null) Assert.False(root.TryGetProperty("reasoning_effort", out _));
+        else Assert.Equal(effort, root.GetProperty("reasoning_effort").GetString());
+    }
+
+    [Fact]
+    public async Task OllamaDisablesThinkingWithNativeThinkFlag()
+    {
+        string? body = null;
+        using var http = new HttpClient(new CaptureHandler(async request =>
+        {
+            body = await request.Content!.ReadAsStringAsync();
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"done\"}}]}") };
+        }));
+        using var provider = new OllamaProvider(httpClient: http);
+
+        await provider.GenerateAsync("qwen3:8b", "system", "user", new LlmGenerationOptions(ThinkingLevel.Off));
+
+        using var document = System.Text.Json.JsonDocument.Parse(body!);
+        Assert.False(document.RootElement.GetProperty("think").GetBoolean());
+        Assert.False(document.RootElement.TryGetProperty("reasoning_effort", out _));
+    }
+
+    [Theory]
     [InlineData("gemma-4-31b-it")]
     [InlineData("gemma4-31b-it")]
     public async Task UnslothDisablesGemmaThinkingForMinimal(string model)
