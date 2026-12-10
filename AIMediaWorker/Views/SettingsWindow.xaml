@@ -57,7 +57,7 @@
                         <ListViewItem><TextBlock x:Uid="SettingsAsrSection" Text="Speech recognition" Padding="10,8" TextWrapping="Wrap" /></ListViewItem>
                         <ListViewItem><TextBlock x:Uid="SettingsNetworkSection" Text="Network" Padding="10,8" /></ListViewItem>
                         <ListViewItem><TextBlock x:Uid="SettingsCaptureSection" Text="Capture" Padding="10,8" /></ListViewItem>
-                        <ListViewItem><TextBlock x:Uid="SettingsAiSection" Text="AI" Padding="10,8" /></ListViewItem>
+                        <ListViewItem><TextBlock x:Uid="SettingsAiSection" Text="LLM" Padding="10,8" /></ListViewItem>
                     </ListView>
                 </Border>
                 <Grid Grid.Column="1">

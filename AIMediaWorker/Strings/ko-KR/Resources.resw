@@ -55,7 +55,7 @@
   <data name="SettingsAsrSection.Text"><value>자동 음성 인식</value></data>
   <data name="SettingsNetworkSection.Text"><value>네트워크</value></data>
   <data name="SettingsCaptureSection.Text"><value>캡처</value></data>
-  <data name="SettingsAiSection.Text"><value>AI</value></data>
+  <data name="SettingsAiSection.Text"><value>LLM</value></data>
   <data name="RightPanelExplorer"><value>탐색기</value></data>
   <data name="RightPanelPlaylist"><value>재생 목록</value></data>
   <data name="RightPanelWebDav"><value>WebDAV</value></data>
