@@ -157,7 +157,7 @@ public sealed partial class BatchSubtitleWindow : Window
             // the CrispASR mode, otherwise the configured text LLM.
             var crispAsr = settings.Llm.MediaEngine == LiveTranslateMode.CrispAsrLiveTranslate;
             TranslationText.Text = crispAsr
-                ? F("BatchTranslationSettings", "CrispASR", AsrRuntimePaths.TranslationModelDisplayName, settings.Llm.TranslationLanguage)
+                ? F("BatchTranslationSettings", L("LocalAsrEngineName"), AsrRuntimePaths.TranslationModelDisplayName, settings.Llm.TranslationLanguage)
                 : F("BatchTranslationSettings", settings.Llm.Provider, settings.Llm.Model ?? "—", settings.Llm.TranslationLanguage);
             ISubtitleBatchTranslator? translator = null;
             ILlmProvider? provider = null;

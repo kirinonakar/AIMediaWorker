@@ -262,14 +262,15 @@ SHA-256: {3}
   <data name="WebDavConnectionCancelled"><value>WebDAV接続をキャンセルしました。</value></data>
   <data name="LiveCaptionEngineSetting.Text"><value>リアルタイム字幕エンジン</value></data>
   <data name="LiveCaptionEngineLocalOption"><value>ローカル ASR + LLM 翻訳</value></data>
-  <data name="LiveCaptionEngineCrispAsrOption"><value>CrispASR + Hy-MT3 翻訳</value></data>
+  <data name="LiveCaptionEngineCrispAsrOption"><value>ローカル ASR + Hy-MT3 翻訳</value></data>
   <data name="LiveCaptionEngineGeminiOption"><value>Gemini 4 Live Translate</value></data>
   <data name="MediaEngineSetting.Text"><value>動画・音声・バッチ</value></data>
   <data name="CaptionEngineSetting.Text"><value>Windows・カメラ字幕</value></data>
   <data name="VoiceInputEngineSetting.Text"><value>音声入力</value></data>
   <data name="VoiceInputEngineLocalOption"><value>ローカル ASR</value></data>
   <data name="VoiceInputEngineGeminiOption"><value>Gemini Live</value></data>
-  <data name="CrispAsrLiveDescription.Text"><value>CrispASR翻訳は動画・音声・バッチの字幕をローカルASRモデルでできるだけ速く作成し、ローカルのHy-MT3 1.8B Q8_0モデルをCrispASR DLLのchat APIで呼び出して翻訳するため、先の字幕が再生前に準備されます。Windows字幕とカメラ字幕はリアルタイムで翻訳します。テキストLLM、APIキー、別プロセスは不要で、インストール時にHy-MT3モデルをasr-workerフォルダーへダウンロードします。</value></data>
+  <data name="LocalAsrEngineName"><value>ローカル ASR</value></data>
+  <data name="CrispAsrLiveDescription.Text"><value>ローカル ASR + Hy-MT3 翻訳は動画・音声・バッチの字幕をローカルASRモデルでできるだけ速く作成し、ローカルのHy-MT3 1.8B Q8_0モデルをCrispASR DLLのchat APIで呼び出して翻訳するため、先の字幕が再生前に準備されます。Windows字幕とカメラ字幕はリアルタイムで翻訳します。テキストLLM、APIキー、別プロセスは不要で、インストール時にHy-MT3モデルをasr-workerフォルダーへダウンロードします。</value></data>
   <data name="CrispAsrLiveRuntimeMissingMessage"><value>CrispASRランタイム（crispasr.dll）が見つかりません。設定 → ASRインストールでCrispASRをインストールまたはアップグレードしてください。</value></data>
   <data name="CrispAsrLiveModelMissingMessage"><value>選択したASRモデルが見つかりません。設定 → ASRインストールでインストールしてください。</value></data>
   <data name="CrispAsrLiveTranslationModelMissingMessage"><value>Hy-MT3翻訳モデルが見つかりません。設定 → ASRインストールでインストールしてください。</value></data>
