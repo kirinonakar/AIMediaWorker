@@ -278,7 +278,7 @@ SHA-256: {3}
   <data name="GeminiLiveModelSetting.Text"><value>Gemini Live モデル</value></data>
   <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate は上で選択した項目で使用されます。再生中は再生位置に合わせて音声を 1 つの Live API セッションへ送信するため、字幕がリアルタイムで表示されそのまま記録されます。Google プロバイダーの API キーを使用します。バッチ字幕は常にローカルの Qwen3 ASR モデルとテキスト LLM を使用します。</value></data>
   <data name="GeminiLiveApiKeyMissingTitle"><value>Google API キーが必要です</value></data>
-  <data name="GeminiLiveApiKeyMissingMessage"><value>Gemini 4 Live Translate を使うには、AI 設定で Google プロバイダーの API キーを保存してください。</value></data>
+  <data name="GeminiLiveApiKeyMissingMessage"><value>Gemini 4 Live Translate を使うには、LLM 設定で Google プロバイダーの API キーを保存してください。</value></data>
   <data name="GeminiLiveDisconnectedTitle"><value>Gemini Live セッション終了</value></data>
   <data name="GeminiLiveDisconnectedMessage"><value>リアルタイム翻訳セッションが終了しました。字幕を再開すると再接続します。</value></data><data name="StatusGeminiLiveStreaming"><value>Gemini 4 Live Translate でリアルタイム字幕を配信中…</value></data>
 </root>

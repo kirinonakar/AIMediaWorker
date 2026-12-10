@@ -278,7 +278,7 @@ Trust this certificate and connect?</value></data>
   <data name="GeminiLiveModelSetting.Text"><value>Gemini Live model</value></data>
   <data name="GeminiLiveDescription.Text"><value>Gemini 4 Live Translate runs wherever it is selected above. During playback it streams audio at the playback pace to one Live API session, so captions appear live and are recorded as they arrive, using the Google provider API key. Batch subtitle generation always uses the local Qwen3 ASR model with the text LLM.</value></data>
   <data name="GeminiLiveApiKeyMissingTitle"><value>Google API key required</value></data>
-  <data name="GeminiLiveApiKeyMissingMessage"><value>Store a Google API key for the Google provider in AI settings to use Gemini 4 Live Translate.</value></data>
+  <data name="GeminiLiveApiKeyMissingMessage"><value>Store a Google API key for the Google provider in LLM settings to use Gemini 4 Live Translate.</value></data>
   <data name="GeminiLiveDisconnectedTitle"><value>Gemini Live session ended</value></data>
   <data name="GeminiLiveDisconnectedMessage"><value>The live translation session closed. Start captions again to reconnect.</value></data><data name="StatusGeminiLiveStreaming"><value>Streaming live captions with Gemini 4 Live Translate…</value></data>
 </root>
