@@ -15,10 +15,13 @@ public enum ThinkingLevel { Default, Off, Low, Medium, High, XHigh, Max, Minimal
 // recognition + Hy-MT3 translation pipeline, and GeminiLiveTranslate streams
 // the audio to the Gemini Live API.
 public enum LiveTranslateMode { LocalLlm, CrispAsrLiveTranslate, GeminiLiveTranslate }
+// Voice input either recognizes locally with the ASR model or streams the
+// microphone to the Gemini Live API.
+public enum VoiceInputMode { LocalAsr, GeminiLive }
 
 public sealed class AppSettings
 {
-    public const int CurrentSchemaVersion = 9;
+    public const int CurrentSchemaVersion = 10;
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public PlaybackSettings Playback { get; set; } = new();
     public SubtitleSettings Subtitle { get; set; } = new();
@@ -141,9 +144,16 @@ public sealed class LlmSettings
     public ThinkingLevel ThinkingLevel { get; set; } = ThinkingLevel.Default;
     public string TranslationLanguage { get; set; } = "English";
     public bool TranslateSubtitles { get; set; }
-    // Live captions combine the local ASR model with a text LLM, translate it
-    // with the in-process Hy-MT3 chat model, or use Gemini 4 Live Translate.
+    // Legacy single engine choice. Settings saved before schema 10 migrate this
+    // value into the per-use engines below, so it is only read during migration.
     public LiveTranslateMode LiveTranslate { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
+    // Engine for video/audio playback subtitles and batch subtitle jobs: local
+    // ASR plus a text LLM, local ASR plus in-process Hy-MT3, or Gemini Live.
+    public LiveTranslateMode MediaEngine { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
+    // Engine for Windows captions and camera live captions.
+    public LiveTranslateMode CaptionEngine { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
+    // Engine for capture voice input, which only needs a transcript.
+    public VoiceInputMode VoiceInput { get; set; } = VoiceInputMode.LocalAsr;
     public string GeminiLiveModel { get; set; } = DefaultGeminiLiveModel;
     public Dictionary<string, List<string>> CachedModels { get; set; } = [];
 }

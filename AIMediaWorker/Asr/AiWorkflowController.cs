@@ -271,7 +271,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         // Playback transcribes the file ahead of the playhead unless Gemini 4 Live
         // Translate is selected. The CrispASR translation engine keeps that fast
         // file-based flow and only swaps the text translator for Hy-MT3.
-        var liveTranslate = _host.Settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate;
+        var liveTranslate = _host.Settings.Llm.MediaEngine == LiveTranslateMode.GeminiLiveTranslate;
         var liveGeneration = generate && liveTranslate;
         if (generate && !liveTranslate && !File.Exists(AsrRuntimePaths.CrispAsrDllPath))
         {
@@ -995,7 +995,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
          string.Equals(_playback.CurrentSource, retry.Source, StringComparison.OrdinalIgnoreCase));
 
     private bool UseCrispAsrTranslation =>
-        _host.Settings.Llm.LiveTranslate == LiveTranslateMode.CrispAsrLiveTranslate;
+        _host.Settings.Llm.MediaEngine == LiveTranslateMode.CrispAsrLiveTranslate;
 
     private CrispAsrChatTranslator OpenCrispAsrTranslator()
     {

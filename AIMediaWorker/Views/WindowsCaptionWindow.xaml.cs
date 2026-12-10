@@ -208,7 +208,7 @@ public sealed partial class WindowsCaptionWindow : Window
                 SetStatus(L("WindowsCaptionStopped.Title"), L("WindowsCaptionStopped.Message"), InfoBarSeverity.Informational);
                 return;
             }
-            if (_settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate)
+            if (_settings.Llm.CaptionEngine == LiveTranslateMode.GeminiLiveTranslate)
             {
                 // Gemini 4 Live Translate handles recognition and translation in
                 // one Live API session, so the local ASR model is not needed.
@@ -217,7 +217,7 @@ public sealed partial class WindowsCaptionWindow : Window
                 CaptionButton.IsEnabled = true;
                 return;
             }
-            if (_settings.Llm.LiveTranslate == LiveTranslateMode.CrispAsrLiveTranslate)
+            if (_settings.Llm.CaptionEngine == LiveTranslateMode.CrispAsrLiveTranslate)
             {
                 // CrispASR recognizes and translates the captured audio in one
                 // local pipeline; Hy-MT3 is installed beside the ASR models.
@@ -595,7 +595,7 @@ public sealed partial class WindowsCaptionWindow : Window
 
     private void OnTranslateClick(object sender, RoutedEventArgs e)
     {
-        if (_settings.Llm.LiveTranslate is LiveTranslateMode.GeminiLiveTranslate or LiveTranslateMode.CrispAsrLiveTranslate)
+        if (_settings.Llm.CaptionEngine is LiveTranslateMode.GeminiLiveTranslate or LiveTranslateMode.CrispAsrLiveTranslate)
         {
             ApplyGeminiTranslationToggle();
             return;

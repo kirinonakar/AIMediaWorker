@@ -269,14 +269,14 @@ public sealed partial class CameraWindow : Window
             {
                 CaptionButton.IsEnabled = false; await _liveAsr.StopAsync(); CaptionButton.Content = L("StartCaptionsText"); CaptionButton.IsEnabled = true; return;
             }
-            if (_settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate)
+            if (_settings.Llm.CaptionEngine == LiveTranslateMode.GeminiLiveTranslate)
             {
                 CaptionButton.IsEnabled = false;
                 await StartGeminiCaptionsAsync();
                 CaptionButton.IsEnabled = true;
                 return;
             }
-            if (_settings.Llm.LiveTranslate == LiveTranslateMode.CrispAsrLiveTranslate)
+            if (_settings.Llm.CaptionEngine == LiveTranslateMode.CrispAsrLiveTranslate)
             {
                 // CrispASR recognizes the microphone audio and translates each
                 // committed sentence with the installed Hy-MT3 model.

@@ -134,6 +134,16 @@ public sealed class SettingsService
             ? LlmSettings.DefaultGeminiLiveModel
             : settings.Llm.GeminiLiveModel.Trim();
         settings.Llm.CachedModels ??= [];
+        if (loadedSchemaVersion < 10)
+        {
+            // The single live-caption engine choice was split into per-use
+            // engines, so an existing settings file keeps behaving the same.
+            settings.Llm.MediaEngine = settings.Llm.LiveTranslate;
+            settings.Llm.CaptionEngine = settings.Llm.LiveTranslate;
+            settings.Llm.VoiceInput = settings.Llm.LiveTranslate == LiveTranslateMode.GeminiLiveTranslate
+                ? VoiceInputMode.GeminiLive
+                : VoiceInputMode.LocalAsr;
+        }
         settings.General ??= new GeneralSettings();
         settings.General.UiFontFamily = string.IsNullOrWhiteSpace(settings.General.UiFontFamily)
             ? GeneralSettings.DefaultUiFontFamily

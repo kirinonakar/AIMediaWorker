@@ -7,6 +7,7 @@ using AIMediaWorker.Llm;
 using AIMediaWorker.Localization;
 using AIMediaWorker.Network;
 using AIMediaWorker.Settings;
+using AIMediaWorker.Subtitle;
 using DispatcherQueueTimer = Microsoft.UI.Dispatching.DispatcherQueueTimer;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
@@ -72,6 +73,9 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
     private readonly AudioCaptureService _dictationAudio = new();
     private readonly LiveCaptionStabilizer _dictationStabilizer = new();
     private readonly LiveAsrController _dictation;
+    private GeminiLiveCaptionController? _dictationGemini;
+    private string _dictationGeminiCommitted = string.Empty;
+    private string _dictationGeminiInterim = string.Empty;
     private readonly bool _settingsProvided;
     private AppSettings _settings;
     private bool _startupWindowCloaked;
@@ -362,7 +366,7 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
     {
         var window = GetForegroundWindow();
         if (!IsExternalWindow(window)) return;
-        if (_dictationArmed && !_dictation.IsRunning && !_startingDictationCapture)
+        if (_dictationArmed && !DictationEngineRunning && !_startingDictationCapture)
             _ = StartDictationAtTargetAsync(window);
     }
 
@@ -479,7 +483,7 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
 
     private async void OnDictationClick(object sender, RoutedEventArgs e)
     {
-        if (_dictationArmed || _dictation.IsRunning || _startingDictationCapture)
+        if (_dictationArmed || DictationEngineRunning || _startingDictationCapture)
         {
             await StopDictationAsync();
             return;
@@ -491,6 +495,22 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
         _dictationTarget = 0;
         try
         {
+            if (_settings.Llm.VoiceInput == VoiceInputMode.GeminiLive)
+            {
+                // Gemini Live recognizes the microphone in the cloud, so the local
+                // runtime and model are not needed; only the Google API key is.
+                if (string.IsNullOrWhiteSpace(ReadGoogleApiKey()))
+                {
+                    ShowStatus(L("GeminiLiveApiKeyMissingMessage"));
+                    return;
+                }
+
+                _dictationArmed = true;
+                ShowStatus(L("DictationReady"));
+                _statusHideTimer.Stop();
+                return;
+            }
+
             if (!File.Exists(AsrRuntimePaths.CrispAsrDllPath))
             {
                 ShowStatus(L("AsrInstallRequiredMessage"));
@@ -533,24 +553,27 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
         finally
         {
             DictationButton.IsEnabled = true;
-            DictationButton.IsChecked = _dictationArmed || _dictation.IsRunning;
+            DictationButton.IsChecked = _dictationArmed || DictationEngineRunning;
         }
     }
 
     private async Task StartDictationAtTargetAsync(nint target)
     {
-        if (!_dictationArmed || _dictation.IsRunning || _startingDictationCapture || !IsExternalWindow(target)) return;
+        if (!_dictationArmed || DictationEngineRunning || _startingDictationCapture || !IsExternalWindow(target)) return;
         _startingDictationCapture = true;
         _dictationTarget = target;
         _injectedDictationText = string.Empty;
+        _dictationGeminiCommitted = string.Empty;
+        _dictationGeminiInterim = string.Empty;
         _dictationStabilizer.Reset();
         _dictationStabilizer.Language = _settings.Asr.Language;
         try
         {
-            await _dictation.StartAsync(_settings.Capture.MicrophoneDeviceId, _settings.Asr.Language);
+            if (_settings.Llm.VoiceInput == VoiceInputMode.GeminiLive) await StartGeminiDictationAsync();
+            else await _dictation.StartAsync(_settings.Capture.MicrophoneDeviceId, _settings.Asr.Language);
             if (!_dictationArmed)
             {
-                await _dictation.StopAsync();
+                await StopDictationEngineAsync();
                 return;
             }
             _acceptDictationResults = true;
@@ -572,7 +595,7 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
         {
             _startingDictationCapture = false;
             DictationButton.IsEnabled = true;
-            DictationButton.IsChecked = _dictationArmed || _dictation.IsRunning;
+            DictationButton.IsChecked = _dictationArmed || DictationEngineRunning;
         }
     }
 
@@ -583,7 +606,7 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
         _acceptDictationResults = false;
         try
         {
-            if (_dictation.IsRunning) await _dictation.StopAsync();
+            await StopDictationEngineAsync();
             ShowStatus(L("DictationStopped"));
         }
         catch (Exception exception)
@@ -595,6 +618,8 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
             _dictationTarget = 0;
             _injectedDictationText = string.Empty;
             _dictationStabilizer.Reset();
+            _dictationGeminiCommitted = string.Empty;
+            _dictationGeminiInterim = string.Empty;
             DictationButton.IsChecked = false;
             DictationButton.IsEnabled = true;
         }
@@ -615,6 +640,99 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
         DictationButton.IsChecked = _dictation.IsRunning;
         await HandleActionErrorAsync(L("LiveAsrErrorTitle"), "CAPTURE_DICTATION_ERROR", exception);
     });
+
+    private bool DictationEngineRunning => _dictation.IsRunning || _dictationGemini is not null;
+
+    private static string? ReadGoogleApiKey() =>
+        new WindowsCredentialService().Read(CredentialIdentifier.ForLlm("Google"))?.Secret;
+
+    private async Task StartGeminiDictationAsync()
+    {
+        // Voice input uses the source transcription of the same Live session the
+        // caption windows open; the translated transcript is simply ignored.
+        var apiKey = ReadGoogleApiKey();
+        if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException(L("GeminiLiveApiKeyMissingMessage"));
+        var controller = new GeminiLiveCaptionController();
+        controller.InputTranscriptionReceived += OnDictationGeminiInput;
+        controller.TurnCompleted += OnDictationGeminiTurnCompleted;
+        controller.Failed += OnDictationGeminiFailed;
+        _dictationGemini = controller;
+        var model = string.IsNullOrWhiteSpace(_settings.Llm.GeminiLiveModel)
+            ? GeminiLiveTranslateClient.DefaultModel
+            : _settings.Llm.GeminiLiveModel.Trim();
+        var targetLanguage = LiveTranslateLanguages.Resolve(_settings.Llm.TranslationLanguage);
+        var sourceLanguage = string.Equals(_settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
+            ? null
+            : LiveTranslateLanguages.TryResolve(_settings.Asr.Language, out var languageCode) ? languageCode : null;
+        try
+        {
+            await controller.StartAsync(_settings.Capture.MicrophoneDeviceId, apiKey, model, targetLanguage, sourceLanguage);
+        }
+        catch
+        {
+            await StopGeminiDictationAsync();
+            throw;
+        }
+    }
+
+    private async Task StopGeminiDictationAsync()
+    {
+        var controller = _dictationGemini;
+        _dictationGemini = null;
+        if (controller is null) return;
+        controller.InputTranscriptionReceived -= OnDictationGeminiInput;
+        controller.TurnCompleted -= OnDictationGeminiTurnCompleted;
+        controller.Failed -= OnDictationGeminiFailed;
+        try { await controller.StopAsync(); }
+        catch (Exception exception) { await AppLog.WriteAsync("warning", "capture", "CAPTURE_DICTATION_GEMINI_STOP_ERROR", exception.Message, exception); }
+        try { await controller.DisposeAsync(); }
+        catch (Exception exception) { await AppLog.WriteAsync("warning", "capture", "CAPTURE_DICTATION_GEMINI_DISPOSE_ERROR", exception.Message, exception); }
+    }
+
+    private async Task StopDictationEngineAsync()
+    {
+        if (_dictation.IsRunning) await _dictation.StopAsync();
+        await StopGeminiDictationAsync();
+    }
+
+    private void OnDictationGeminiInput(object? sender, GeminiLiveTranscription transcription) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!_acceptDictationResults || !ReferenceEquals(sender, _dictationGemini)) return;
+        var text = SubtitleTextFlow.CollapseWhitespace(transcription.Text);
+        if (text.Length == 0) return;
+        if (transcription.IsInterim) _dictationGeminiInterim = text;
+        else
+        {
+            _dictationGeminiCommitted = AppendDictationText(_dictationGeminiCommitted, text);
+            _dictationGeminiInterim = string.Empty;
+        }
+
+        var caption = AppendDictationText(_dictationGeminiCommitted, _dictationGeminiInterim);
+        if (caption.Length == 0) return;
+        InjectDictationText(caption);
+    });
+
+    private void OnDictationGeminiTurnCompleted(object? sender, EventArgs e) => DispatcherQueue.TryEnqueue(() =>
+    {
+        if (!ReferenceEquals(sender, _dictationGemini) || _dictationGeminiInterim.Length == 0) return;
+        // A turn can end before the final transcription arrives; keep the remaining
+        // hypothesis instead of dropping the last words, like the caption windows.
+        _dictationGeminiCommitted = AppendDictationText(_dictationGeminiCommitted, _dictationGeminiInterim);
+        _dictationGeminiInterim = string.Empty;
+    });
+
+    private void OnDictationGeminiFailed(object? sender, Exception exception) => DispatcherQueue.TryEnqueue(async () =>
+    {
+        if (!ReferenceEquals(sender, _dictationGemini)) return;
+        _dictationArmed = false;
+        _acceptDictationResults = false;
+        await StopGeminiDictationAsync();
+        DictationButton.IsChecked = _dictation.IsRunning;
+        await HandleActionErrorAsync(L("LiveAsrErrorTitle"), "CAPTURE_DICTATION_ERROR", exception);
+    });
+
+    private static string AppendDictationText(string current, string next) =>
+        SubtitleTextFlow.Append(SubtitleTextFlow.CollapseWhitespace(current), SubtitleTextFlow.CollapseWhitespace(next));
 
     private static bool IsExternalWindow(nint window)
     {
@@ -974,6 +1092,7 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
     {
         _dictationArmed = false;
         _acceptDictationResults = false;
+        await StopGeminiDictationAsync();
         try { await _dictation.DisposeAsync(); }
         catch (Exception exception) { await AppLog.WriteAsync("error", "capture", "CAPTURE_DICTATION_SHUTDOWN_ERROR", exception.Message, exception); }
         try { await _dictationAsr.DisposeAsync(); }
