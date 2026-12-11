@@ -8,7 +8,11 @@ public sealed record LiveCaptionUpdate(
     string CommittedDelta,
     string UnstableText,
     bool IsFinal,
-    bool IsFlush = false);
+    bool IsFlush = false)
+{
+    internal IReadOnlyList<AsrWord> CommittedUnits { get; init; } = [];
+    internal IReadOnlyList<AsrWord> ProvisionalUnits { get; init; } = [];
+}
 
 /// <summary>
 /// Turns overlapping rolling-window ASR results into one continuous transcript.
@@ -25,6 +29,7 @@ public sealed class LiveCaptionStabilizer
 
     private readonly long _holdbackMicroseconds;
     private readonly List<string> _confirmed = [];
+    private IReadOnlyList<AsrWord> _provisionalUnits = [];
     private long _confirmedUntilMicroseconds = -1;
     private long _newestEndMicroseconds = -1;
     private string _newestTimedText = string.Empty;
@@ -54,6 +59,7 @@ public sealed class LiveCaptionStabilizer
         var previouslyConfirmed = ConfirmedText;
         var segments = result.Segments ?? (result.Segment is { } segment ? new[] { segment } : Array.Empty<AsrSegment>());
         var units = CreateTimedUnits(segments);
+        var committed = new List<AsrWord>();
         var isFinal = string.Equals(result.Event, "final", StringComparison.OrdinalIgnoreCase);
         var isFlush = string.Equals(result.Event, "flush", StringComparison.OrdinalIgnoreCase);
 
@@ -78,18 +84,17 @@ public sealed class LiveCaptionStabilizer
                     _confirmedUntilMicroseconds = unit.EndMicroseconds;
                     continue;
                 }
-                AppendConfirmed(unit.Text);
+                var addition = AppendConfirmed(unit.Text);
+                if (addition.Length > 0) committed.Add(unit with { Text = addition });
                 _confirmedUntilMicroseconds = unit.EndMicroseconds;
                 _lastConfirmedTimedText = Normalize(unit.Text);
             }
 
-            ProvisionalText = Join(units
-                .Where(unit => unit.EndMicroseconds > _confirmedUntilMicroseconds)
-                .Select(unit => unit.Text));
+            _provisionalUnits = units.Where(unit => unit.EndMicroseconds > _confirmedUntilMicroseconds).ToArray();
+            ProvisionalText = Join(_provisionalUnits.Select(unit => unit.Text));
             if (isFinal || isFlush)
             {
-                AppendConfirmed(ProvisionalText);
-                ProvisionalText = string.Empty;
+                committed.AddRange(CommitTimedTail());
                 _confirmedUntilMicroseconds = Math.Max(_confirmedUntilMicroseconds, newestEnd);
                 _lastConfirmedTimedText = Normalize(newestUnit.Text);
                 if (isFlush) _previousWindowText = string.Empty;
@@ -105,7 +110,11 @@ public sealed class LiveCaptionStabilizer
 
         var confirmed = ConfirmedText;
         var delta = GetAppendedText(previouslyConfirmed, confirmed);
-        return new LiveCaptionUpdate(DisplayText, confirmed, delta, ProvisionalText, isFinal, isFlush);
+        return new LiveCaptionUpdate(DisplayText, confirmed, delta, ProvisionalText, isFinal, isFlush)
+        {
+            CommittedUnits = committed,
+            ProvisionalUnits = _provisionalUnits
+        };
     }
 
     /// <summary>
@@ -120,8 +129,7 @@ public sealed class LiveCaptionStabilizer
     private LiveCaptionUpdate CommitProvisional(bool isFinal, bool isFlush)
     {
         var previouslyConfirmed = ConfirmedText;
-        if (ProvisionalText.Length > 0) AppendConfirmed(ProvisionalText);
-        ProvisionalText = string.Empty;
+        var committed = CommitTimedTail();
         _previousWindowText = string.Empty;
         if (_newestEndMicroseconds >= 0)
         {
@@ -131,12 +139,36 @@ public sealed class LiveCaptionStabilizer
 
         var confirmed = ConfirmedText;
         return new LiveCaptionUpdate(confirmed, confirmed,
-            GetAppendedText(previouslyConfirmed, confirmed), string.Empty, isFinal, isFlush);
+            GetAppendedText(previouslyConfirmed, confirmed), string.Empty, isFinal, isFlush)
+            { CommittedUnits = committed };
+    }
+
+    private IReadOnlyList<AsrWord> CommitTimedTail()
+    {
+        var tail = ProvisionalText;
+        var addition = AppendConfirmed(tail);
+        var units = _provisionalUnits;
+        _provisionalUnits = [];
+        ProvisionalText = string.Empty;
+        // An overlapping prefix may have been removed when committing the tail.
+        if (addition.Length == 0 || units.Count == 0) return [];
+        if (addition == tail) return units;
+        var remaining = addition.Length;
+        var index = units.Count;
+        while (index > 0 && remaining > 0)
+        {
+            remaining -= units[--index].Text.Length;
+            while (remaining > 0 && char.IsWhiteSpace(addition[remaining - 1])) remaining--;
+        }
+        var result = units.Skip(index).ToArray();
+        if (remaining < 0) result[0] = result[0] with { Text = result[0].Text[(-remaining)..] };
+        return result;
     }
 
     public void Reset()
     {
         _confirmed.Clear();
+        _provisionalUnits = [];
         _confirmedUntilMicroseconds = -1;
         _newestEndMicroseconds = -1;
         _newestTimedText = string.Empty;
@@ -156,6 +188,7 @@ public sealed class LiveCaptionStabilizer
                 AppendConfirmed(_previousWindowText[..overlap.OldStart]);
         }
 
+        _provisionalUnits = [];
         ProvisionalText = current;
         _previousWindowText = current;
         if (isFinal || isFlush)
@@ -166,14 +199,15 @@ public sealed class LiveCaptionStabilizer
         }
     }
 
-    private void AppendConfirmed(string text)
+    private string AppendConfirmed(string text)
     {
         var normalized = Normalize(text);
-        if (normalized.Length == 0) return;
+        if (normalized.Length == 0) return string.Empty;
         var existing = Join(_confirmed);
         var overlap = FindBestSuffixPrefixOverlap(existing, normalized);
         var addition = overlap.NewLength > 0 ? normalized[overlap.NewLength..].Trim() : normalized;
         if (addition.Length > 0) _confirmed.Add(addition);
+        return addition;
     }
 
     private static string GetAppendedText(string previous, string current)
@@ -188,16 +222,15 @@ public sealed class LiveCaptionStabilizer
         return overlap.NewLength > 0 ? current[overlap.NewLength..].TrimStart() : current;
     }
 
-    private IReadOnlyList<TimedText> CreateTimedUnits(IReadOnlyList<AsrSegment> segments)
+    private IReadOnlyList<AsrWord> CreateTimedUnits(IReadOnlyList<AsrSegment> segments)
     {
-        var units = new List<TimedText>();
+        var units = new List<AsrWord>();
         foreach (var segment in segments.OrderBy(segment => segment.StartMicroseconds))
         {
             if (segment.Words is { Count: > 0 })
             {
                 // The aligner may return sub-word tokens. Reconstruct display
-                // units from the original segment text and only use word
-                // timestamps for the holdback calculation. This preserves the
+                // units with the first and last word timestamps. This preserves the
                 // ASR's Korean word spaces and prevents Japanese tokens from
                 // turning into "こ ん に ち は".
                 var sourceUnits = CreateSourceTimedUnits(segment);
@@ -206,13 +239,8 @@ public sealed class LiveCaptionStabilizer
                     units.AddRange(sourceUnits);
                     continue;
                 }
-
-                units.Add(new TimedText(segment.EndMicroseconds, segment.Text));
             }
-            else if (!string.IsNullOrWhiteSpace(segment.Text))
-            {
-                units.Add(new TimedText(segment.EndMicroseconds, segment.Text));
-            }
+            AddSourceUnit(units, segment.Text, segment.StartMicroseconds, segment.EndMicroseconds);
         }
         return units;
     }
@@ -275,7 +303,7 @@ public sealed class LiveCaptionStabilizer
     private static bool IsNoSpaceCjk(char character) =>
         character is >= '\u3040' and <= '\u30ff' or >= '\u3400' and <= '\u9fff';
 
-    private IReadOnlyList<TimedText>? CreateSourceTimedUnits(AsrSegment segment)
+    private IReadOnlyList<AsrWord>? CreateSourceTimedUnits(AsrSegment segment)
     {
         var source = segment.Text.Trim();
         var words = segment.Words?
@@ -294,7 +322,7 @@ public sealed class LiveCaptionStabilizer
             cursor = start + token.Length;
         }
 
-        var result = new List<TimedText>();
+        var result = new List<AsrWord>();
         if (!source.Any(char.IsWhiteSpace) && source.Any(IsNoSpaceCjk))
         {
             // Japanese (and other unspaced CJK) must retain the source's exact
@@ -306,7 +334,7 @@ public sealed class LiveCaptionStabilizer
             {
                 var start = index == 0 ? 0 : starts[index];
                 var end = index + 1 < words.Length ? starts[index + 1] : source.Length;
-                AddSourceUnit(result, source[start..end], words[index].EndMicroseconds);
+                AddSourceUnit(result, source[start..end], words[index].StartMicroseconds, words[index].EndMicroseconds);
             }
             return result.Count == 0 ? null : result;
         }
@@ -314,23 +342,25 @@ public sealed class LiveCaptionStabilizer
         // Keep punctuation that the aligner does not expose as a word (for
         // example an opening Japanese quote) in the rendered transcript.
         var groupStart = 0;
+        var groupWord = 0;
         for (var index = 1; index < words.Length; index++)
         {
             var gap = source[starts[index - 1]..starts[index]];
             if (!gap.Any(char.IsWhiteSpace)) continue;
 
-            AddSourceUnit(result, source[groupStart..starts[index]], words[index - 1].EndMicroseconds);
+            AddSourceUnit(result, source[groupStart..starts[index]], words[groupWord].StartMicroseconds, words[index - 1].EndMicroseconds);
             groupStart = starts[index];
+            groupWord = index;
         }
 
-        AddSourceUnit(result, source[groupStart..], words[^1].EndMicroseconds);
+        AddSourceUnit(result, source[groupStart..], words[groupWord].StartMicroseconds, words[^1].EndMicroseconds);
         return result.Count == 0 ? null : result;
     }
 
-    private static void AddSourceUnit(List<TimedText> result, string text, long endMicroseconds)
+    private static void AddSourceUnit(List<AsrWord> result, string text, long startMicroseconds, long endMicroseconds)
     {
-        var normalized = text.Trim();
-        if (normalized.Length > 0) result.Add(new TimedText(endMicroseconds, normalized));
+        var normalized = Normalize(text);
+        if (normalized.Length > 0) result.Add(new AsrWord { StartMicroseconds = startMicroseconds, EndMicroseconds = endMicroseconds, Text = normalized });
     }
 
     private static int FindToken(string source, string token, int start)
@@ -355,6 +385,4 @@ public sealed class LiveCaptionStabilizer
 
         return -1;
     }
-
-    private sealed record TimedText(long EndMicroseconds, string Text);
 }

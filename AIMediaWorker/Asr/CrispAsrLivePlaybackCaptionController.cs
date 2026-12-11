@@ -98,6 +98,8 @@ internal sealed class CrispAsrLivePlaybackCaptionController
     {
         _options = options;
         _updates = updates;
+        ReachedEnd = false;
+        _failure = null;
         var start = Math.Max(0, options.StartMicroseconds);
         var streamPosition = Math.Max(0, start - BackfillMicroseconds);
         lock (_stateSync)
@@ -108,12 +110,12 @@ internal sealed class CrispAsrLivePlaybackCaptionController
 
         var buffer = new List<byte>(BytesPerSecond);
         var eof = false;
+        await using var models = new CrispAsrModels();
         var audio = DecodeFrom(streamPosition, cancellationToken);
-        var session = OpenSession(streamPosition);
+        var session = OpenSession(streamPosition, models);
         try
         {
-            // Loading the ASR and Hy-MT3 chat models happens once per session;
-            // audio starts flowing only after both are ready.
+            // A seek replaces the stream and its pending text but keeps both models.
             await session.StartAsync(cancellationToken).ConfigureAwait(false);
             while (true)
             {
@@ -122,7 +124,7 @@ internal sealed class CrispAsrLivePlaybackCaptionController
                     throw new AsrWorkerException("CRISPASR_LIVE_ERROR", failure.Message);
 
                 var state = options.PlaybackState();
-                if (state is PlaybackState.Failed or PlaybackState.Disposed or PlaybackState.Uninitialized)
+                if (state is PlaybackState.Failed or PlaybackState.Disposed or PlaybackState.Uninitialized or PlaybackState.Ended)
                     break;
 
                 var position = Math.Max(0, options.PlaybackPositionMicroseconds());
@@ -144,7 +146,7 @@ internal sealed class CrispAsrLivePlaybackCaptionController
                         _lastEnd = position;
                     }
                     audio = DecodeFrom(streamPosition, cancellationToken);
-                    session = OpenSession(streamPosition);
+                    session = OpenSession(streamPosition, models);
                     await session.StartAsync(cancellationToken).ConfigureAwait(false);
                     continue;
                 }
@@ -184,17 +186,15 @@ internal sealed class CrispAsrLivePlaybackCaptionController
                 await Task.Delay(40, cancellationToken).ConfigureAwait(false);
             }
 
-            if (session is not null)
-            {
-                await session.CompleteAsync(cancellationToken).ConfigureAwait(false);
-                session = null;
-                ReachedEnd = eof;
-            }
+            await session.CompleteAsync(cancellationToken).ConfigureAwait(false);
+            if (Interlocked.Exchange(ref _failure, null) is { } finalFailure)
+                throw new AsrWorkerException("CRISPASR_LIVE_ERROR", finalFailure.Message);
+            ReachedEnd = eof;
         }
         finally
         {
-            await audio.DisposeAsync().ConfigureAwait(false);
-            if (session is not null) await CloseSessionAsync(session).ConfigureAwait(false);
+            try { await audio.DisposeAsync().ConfigureAwait(false); }
+            finally { await CloseSessionAsync(session).ConfigureAwait(false); }
         }
     }
 
@@ -202,9 +202,9 @@ internal sealed class CrispAsrLivePlaybackCaptionController
         AsrAudioDecoder.DecodeAsync(_options.FfmpegPath, _options.Input, startMicroseconds, ReadSamples,
             _options.AudioStreamIndex, cancellationToken).GetAsyncEnumerator(cancellationToken);
 
-    private CrispAsrLiveTranslateSession OpenSession(long originMicroseconds)
+    private CrispAsrLiveTranslateSession OpenSession(long originMicroseconds, CrispAsrModels models)
     {
-        var session = new CrispAsrLiveTranslateSession(_options.Session);
+        var session = new CrispAsrLiveTranslateSession(_options.Session, displayOnly: false, models);
         lock (_stateSync)
         {
             _origin = originMicroseconds;
@@ -231,24 +231,27 @@ internal sealed class CrispAsrLivePlaybackCaptionController
         lock (_stateSync)
         {
             if (!ReferenceEquals(sender, _session)) return;
-            var origin = _origin;
-            var start = _lastEnd;
-            // t is the stream time of the step that decided the translation and
-            // lag_ms says how long after the audio it was ready, so the sentence
-            // ended around t - lag_ms.
-            var end = origin + (long)Math.Round(Math.Max(0, caption.TimeSeconds - caption.LagSeconds) * 1_000_000);
-            if (end <= start + 150_000) end = start + 150_000;
-            var cue = new SubtitleCue
-            {
-                StartMicroseconds = start,
-                EndMicroseconds = end,
-                Text = caption.Text,
-                TranslatedText = caption.Translation,
-                Source = SubtitleCueSource.Live
-            };
-            if (caption.IsFinal) _lastEnd = end;
+            var cue = CreateCue(caption, _origin, _lastEnd);
+            if (cue is null) return;
+            if (caption.IsFinal) _lastEnd = cue.EndMicroseconds;
             _updates?.TryWrite(new CrispAsrLiveCaptionUpdate(cue, caption.IsFinal));
         }
+    }
+
+    internal static SubtitleCue? CreateCue(CrispAsrLiveCaption caption, long origin, long lastEnd)
+    {
+        // Backfill is recognition context. Never move it past the seek point.
+        var end = origin + caption.EndMicroseconds;
+        if (end <= lastEnd) return null;
+        var start = caption.StartMicroseconds is { } timestamp ? Math.Max(lastEnd, origin + timestamp) : lastEnd;
+        return new SubtitleCue
+        {
+            StartMicroseconds = Math.Min(start, end - 1),
+            EndMicroseconds = end,
+            Text = caption.Text,
+            TranslatedText = caption.Translation,
+            Source = SubtitleCueSource.Live
+        };
     }
 
     private void OnFailed(object? sender, Exception exception)

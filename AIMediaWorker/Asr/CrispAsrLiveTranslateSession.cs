@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Threading.Channels;
 using AIMediaWorker.Llm;
 using AIMediaWorker.Localization;
 using AIMediaWorker.Settings;
@@ -60,7 +59,8 @@ internal sealed record CrispAsrLiveCaption(
     string Text,
     string Translation,
     bool IsFinal,
-    double TimeSeconds,
+    long? StartMicroseconds,
+    long EndMicroseconds,
     double LagSeconds,
     int UtteranceId,
     int SentenceId);
@@ -73,58 +73,60 @@ internal sealed record CrispAsrLiveCaption(
 internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
 {
     private const int SampleRate = 16_000;
-    private const int MaximumOpenCharacters = 240;
     // Let the rolling decoder settle briefly so a half-recognized word is not
     // translated as a separate caption.
     private const int DraftSettleMilliseconds = 120;
     private readonly object _stateSync = new();
     private readonly CrispAsrLiveTranslateOptions _options;
-    private readonly AsrWorkerClient _asr = new();
+    private readonly CrispAsrModels _models;
+    private readonly bool _ownsModels;
     private readonly LiveCaptionStabilizer _stabilizer;
-    private readonly Channel<TranslationItem> _translations = Channel.CreateUnbounded<TranslationItem>(
-        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly CrispAsrSentenceBuffer _sentences = new();
+    private readonly CrispAsrTranslationQueue _translations;
     private readonly CancellationTokenSource _cancellation = new();
     private Task? _startTask;
     private Task? _translationTask;
+    private Task? _disposeTask;
     private CrispAsrChatTranslator? _translator;
     private string? _streamId;
     private long _receivedSamples;
-    private string _pendingText = string.Empty;
-    private double _pendingEndSeconds;
-    private double _latestEndSeconds;
-    private int _sentenceId;
     private int _utteranceId;
     private DraftTranslation? _latestDraft;
     private string _lastDraftTranslation = string.Empty;
-    private int _draftQueued;
-    private bool _completed;
+    private volatile bool _completed;
     private bool _completing;
-    private bool _disposed;
 
     public event EventHandler<CrispAsrLiveCaption>? CaptionReceived;
     public event EventHandler<Exception>? Failed;
 
-    public CrispAsrLiveTranslateSession(CrispAsrLiveTranslateOptions options)
+    public CrispAsrLiveTranslateSession(CrispAsrLiveTranslateOptions options, bool displayOnly,
+        CrispAsrModels? models = null)
     {
         _options = options;
+        _ownsModels = models is null;
+        _models = models ?? new CrispAsrModels();
+        _translations = new CrispAsrTranslationQueue(displayOnly);
         _stabilizer = new LiveCaptionStabilizer(language: options.SourceLanguage);
-        _asr.LiveResultReceived += OnAsrResult;
-        _asr.WorkerLog += OnWorkerLog;
+        _models.Asr.WorkerLog += OnWorkerLog;
     }
 
-    /// <summary>Loads the ASR model and the Hy-MT3 chat model once per session.</summary>
-    public Task StartAsync(CancellationToken cancellationToken = default) =>
-        _startTask ??= StartCoreAsync(cancellationToken);
+    public Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        lock (_stateSync)
+        {
+            ObjectDisposedException.ThrowIf(_disposeTask is not null || _completed, this);
+            return _startTask ??= StartCoreAsync(cancellationToken);
+        }
+    }
 
     private async Task StartCoreAsync(CancellationToken cancellationToken)
     {
-        await _asr.StartAsync(_options.RuntimeDirectory, cancellationToken).ConfigureAwait(false);
-        await _asr.LoadModelAsync(_options.AsrModelPath, _options.AlignerPath,
-            _options.Device, _options.Precision, cancellationToken: cancellationToken).ConfigureAwait(false);
-        _translator = await Task.Run(() => CrispAsrChatTranslator.Open(
-            _options.RuntimeDirectory, _options.TranslationModelPath, _options.TargetLanguage),
-            cancellationToken).ConfigureAwait(false);
-        _streamId = await _asr.StartStreamingAsync(_options.SourceLanguage, cancellationToken).ConfigureAwait(false);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _cancellation.Token);
+        await _models.LoadAsrAsync(_options.RuntimeDirectory, _options.AsrModelPath, _options.AlignerPath,
+            _options.Device, _options.Precision, null, linked.Token).ConfigureAwait(false);
+        _translator = await _models.GetTranslatorAsync(_options, linked.Token).ConfigureAwait(false);
+        _streamId = await _models.Asr.StartStreamingAsync(_options.SourceLanguage, OnAsrResultAsync, linked.Token)
+            .ConfigureAwait(false);
         _translationTask = Task.Run(() => TranslateLoopAsync(_cancellation.Token), CancellationToken.None);
     }
 
@@ -136,7 +138,7 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
         var streamId = _streamId;
         if (streamId is null) return;
         Interlocked.Add(ref _receivedSamples, pcm16.Length / sizeof(short));
-        await _asr.PushAudioAsync(streamId, pcm16, cancellationToken).ConfigureAwait(false);
+        await _models.Asr.PushAudioAsync(streamId, pcm16, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -145,201 +147,93 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
     /// </summary>
     public async Task CompleteAsync(CancellationToken cancellationToken = default)
     {
-        if (_completed) return;
-        if (_startTask is null)
-        {
-            _completed = true;
-            _translations.Writer.TryComplete();
-            return;
-        }
-
         lock (_stateSync)
         {
-            if (_completing) return;
+            if (_completed || _completing) return;
             _completing = true;
         }
-        await _startTask.ConfigureAwait(false);
-        var streamId = _streamId;
-        if (streamId is not null)
+        try
         {
-            _streamId = null;
-            try
+            if (_startTask is not null) await _startTask.ConfigureAwait(false);
+            if (_streamId is { } streamId)
             {
-                // StopStreamingAsync emits the final ASR result, which flushes
-                // the open sentence into the translation queue.
-                await _asr.StopStreamingAsync(streamId, cancellationToken).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                _translations.Writer.TryComplete();
-                throw;
-            }
-            catch (Exception exception)
-            {
-                Failed?.Invoke(this, exception);
-                _translations.Writer.TryComplete();
+                await _models.Asr.StopStreamingAsync(streamId, cancellationToken).ConfigureAwait(false);
+                _streamId = null;
             }
         }
-        else _translations.Writer.TryComplete();
-
-        _translations.Writer.TryComplete();
-        _completed = true;
-        var translationTask = _translationTask;
-        if (translationTask is not null)
+        finally
         {
-            try { await translationTask.WaitAsync(TimeSpan.FromSeconds(60), cancellationToken).ConfigureAwait(false); }
-            catch (TimeoutException) { }
-            catch (OperationCanceledException) { }
+            _completed = true;
+            _translations.Complete();
         }
+        if (_translationTask is not null)
+            await _translationTask.WaitAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
-        lock (_stateSync) _completed = true;
-        _cancellation.Cancel();
-        _asr.LiveResultReceived -= OnAsrResult;
-        _asr.WorkerLog -= OnWorkerLog;
-        try { await _asr.DisposeAsync().ConfigureAwait(false); } catch { }
-
-        var translator = _translator;
-        _translator = null;
-        if (translator is not null)
-        {
-            try { await translator.DisposeAsync().ConfigureAwait(false); } catch { }
-        }
-
-        _translations.Writer.TryComplete();
-        var translationTask = _translationTask;
-        if (translationTask is not null)
-        {
-            try { await translationTask.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
-        }
-        _cancellation.Dispose();
-    }
-
-    private void OnAsrResult(object? sender, AsrEvent result)
-    {
-        if (_completed) return;
         lock (_stateSync)
         {
-            LiveCaptionUpdate update;
-            try { update = _stabilizer.UpdateState(result); }
-            catch (Exception exception)
+            _completed = true;
+            return new(_disposeTask ??= DisposeCoreAsync());
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        _cancellation.Cancel();
+        _translations.Complete();
+        _models.Asr.WorkerLog -= OnWorkerLog;
+        try
+        {
+            if (_startTask is not null)
             {
-                Failed?.Invoke(this, exception);
+                // StartAsync reports its own error. A late native open must still be released.
+                await _startTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+            if (_streamId is { } streamId)
+                await _models.Asr.DiscardStreamAsync(streamId).ConfigureAwait(false);
+            if (_translationTask is not null) await _translationTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            _cancellation.Dispose();
+            if (_ownsModels) await _models.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
+    // The stream's decode gate orders partial, silence-flush and final callbacks.
+    private async Task OnAsrResultAsync(AsrEvent result, CancellationToken cancellationToken)
+    {
+        if (_completed) return;
+        var update = _stabilizer.UpdateState(result);
+        var fallbackEnd = Interlocked.Read(ref _receivedSamples) * 1_000_000L / SampleRate;
+        foreach (var item in _sentences.Append(update, fallbackEnd))
+        {
+            lock (_stateSync)
+            {
+                _latestDraft = null;
+                _lastDraftTranslation = string.Empty;
+            }
+            await _translations.WriteAsync(item, cancellationToken).ConfigureAwait(false);
+        }
+
+        lock (_stateSync)
+        {
+            if (_completed || update.IsFinal || update.IsFlush || update.UnstableText.Length == 0)
+            {
+                _latestDraft = null;
                 return;
             }
-
-            var hasEnd = result.Segments is { Count: > 0 } || result.Segment?.EndMicroseconds is not null;
-            var endMicroseconds = result.Segments is { Count: > 0 }
-                ? result.Segments.Max(segment => segment.EndMicroseconds)
-                : result.Segment?.EndMicroseconds
-                  ?? Interlocked.Read(ref _receivedSamples) * 1_000_000L / SampleRate;
-            var endSeconds = hasEnd ? Math.Max(0, endMicroseconds / 1_000_000d) : _latestEndSeconds;
-            if (hasEnd) _latestEndSeconds = Math.Max(_latestEndSeconds, endSeconds);
-
-            // The provisional tail matches the rolling-window display: the capture
-            // windows replace their interim line with it, while the playback
-            // controller shows it as a draft caption.
             var draft = update.UnstableText.Trim();
-            if (!update.IsFinal && !update.IsFlush && draft.Length > 0)
-                Raise(new CrispAsrLiveCaption(draft, string.Empty, false, endSeconds, 0, 0, _sentenceId + 1));
-
-            AppendCommitted(update.CommittedDelta, endSeconds);
-            // Translate the sentence that is still being recognized as well;
-            // waiting for its terminator is what made the Windows caption's
-            // translation appear seconds after its source text.
-            if (!update.IsFinal && !update.IsFlush && draft.Length > 0)
-                QueueDraftTranslation(draft, endSeconds);
-            if (update.IsFinal) CompleteTranslations();
-            else if (update.IsFlush) FlushPendingTranslation();
+            var text = SubtitleTextFlow.Append(_sentences.Text, draft);
+            var start = _sentences.Start ?? update.ProvisionalUnits.FirstOrDefault()?.StartMicroseconds;
+            var end = update.ProvisionalUnits.LastOrDefault()?.EndMicroseconds ?? fallbackEnd;
+            Raise(new CrispAsrLiveCaption(draft, string.Empty, false, start, end, 0, 0, _sentences.NextId));
+            if (_latestDraft?.Text != text)
+                _latestDraft = new DraftTranslation(text, draft, start, end, _sentences.NextId);
+            _translations.QueueDraft();
         }
-    }
-
-    private void AppendCommitted(string delta, double endSeconds)
-    {
-        if (!string.IsNullOrWhiteSpace(delta))
-            _pendingText = AppendText(_pendingText, delta.Trim());
-        _pendingEndSeconds = Math.Max(_pendingEndSeconds, endSeconds);
-        while (TryTakeSentence(out var sentence)) Enqueue(sentence, _pendingEndSeconds);
-    }
-
-    private bool TryTakeSentence(out string sentence)
-    {
-        sentence = string.Empty;
-        var text = _pendingText;
-        for (var index = 0; index < text.Length; index++)
-        {
-            if (!SubtitlePunctuation.IsSentenceTerminator(text, index)) continue;
-            var end = index + 1;
-            while (end < text.Length && SubtitlePunctuation.IsClosingCharacter(text[end])) end++;
-            var candidate = text[..end].Trim();
-            _pendingText = text[end..].TrimStart();
-            if (candidate.Length == 0) continue;
-            sentence = candidate;
-            return true;
-        }
-
-        // Keep latency bounded for an unpunctuated monologue by committing a
-        // long open sentence at the last clause or word boundary.
-        if (text.Length >= MaximumOpenCharacters)
-        {
-            var split = text.LastIndexOfAny([' ', ',', '，', '、']);
-            if (split <= 0 || split < text.Length / 2) split = text.Length;
-            var candidate = text[..split].Trim();
-            _pendingText = text[split..].TrimStart();
-            if (candidate.Length > 0)
-            {
-                sentence = candidate;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void CompleteTranslations()
-    {
-        FlushPendingTranslation();
-        _translations.Writer.TryComplete();
-    }
-
-    private void FlushPendingTranslation()
-    {
-        // The open sentence is committed now, so its translation supersedes
-        // any provisional translation that is queued or still in flight.
-        _latestDraft = null;
-        var text = _pendingText.Trim();
-        if (text.Length > 0) Enqueue(text, _pendingEndSeconds);
-        _pendingText = string.Empty;
-    }
-
-    private void Enqueue(string text, double endSeconds)
-    {
-        var normalized = text.Trim();
-        if (normalized.Length == 0) return;
-        _sentenceId++;
-        // A committed sentence's own translation replaces the provisional one.
-        _latestDraft = null;
-        _lastDraftTranslation = string.Empty;
-        _translations.Writer.TryWrite(new TranslationItem(normalized, endSeconds, _sentenceId));
-    }
-
-    /// <summary>
-    /// Queues the sentence that is still being recognized for translation.
-    /// Only one draft marker is kept in the queue and the newest text replaces
-    /// the previous one, so a slow translator never works through a backlog of
-    /// stale provisional captions.
-    /// </summary>
-    private void QueueDraftTranslation(string draft, double endSeconds)
-    {
-        var text = AppendText(_pendingText, draft).Trim();
-        if (text.Length == 0) return;
-        if (_latestDraft is { } existing && string.Equals(existing.Text, text, StringComparison.Ordinal)) return;
-        _latestDraft = new DraftTranslation(text, draft, endSeconds, _sentenceId + 1);
-        if (Interlocked.CompareExchange(ref _draftQueued, 1, 0) == 0)
-            _translations.Writer.TryWrite(TranslationItem.DraftMarker);
     }
 
     private async Task TranslateDraftAsync(CancellationToken cancellationToken)
@@ -382,7 +276,7 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
             // has superseded this text while it was being translated.
             if (!ReferenceEquals(_latestDraft, draft) || _completed) return;
             _lastDraftTranslation = draft.Text;
-            Raise(new CrispAsrLiveCaption(draft.DisplayText, translated, false, draft.EndSeconds, 0, 0, draft.SentenceId));
+            Raise(new CrispAsrLiveCaption(draft.DisplayText, translated, false, draft.Start, draft.End, 0, 0, draft.SentenceId));
         }
     }
 
@@ -390,11 +284,10 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
     {
         try
         {
-            await foreach (var item in _translations.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            while (await _translations.ReadAsync(cancellationToken).ConfigureAwait(false) is { } item)
             {
-                if (item.IsDraft)
+                if (item == TranslationItem.DraftMarker)
                 {
-                    Interlocked.Exchange(ref _draftQueued, 0);
                     await TranslateDraftAsync(cancellationToken).ConfigureAwait(false);
                     continue;
                 }
@@ -412,14 +305,16 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
                     Failed?.Invoke(this, exception);
                     continue;
                 }
+                cancellationToken.ThrowIfCancellationRequested();
                 if (translated.Length == 0) continue;
                 var lag = Stopwatch.GetElapsedTime(started).TotalSeconds;
-                Raise(new CrispAsrLiveCaption(item.Text, translated, true, item.EndSeconds, lag,
+                Raise(new CrispAsrLiveCaption(item.Text, translated, true, item.StartMicroseconds, item.EndMicroseconds, lag,
                     Interlocked.Increment(ref _utteranceId), item.SentenceId));
             }
         }
         catch (OperationCanceledException) { }
         catch (Exception exception) { Failed?.Invoke(this, exception); }
+        finally { _translations.Complete(); }
     }
 
     private void Raise(CrispAsrLiveCaption caption)
@@ -430,29 +325,5 @@ internal sealed class CrispAsrLiveTranslateSession : IAsyncDisposable
 
     private void OnWorkerLog(object? sender, string message) => _options.Diagnostic?.Invoke(message);
 
-    private static string AppendText(string current, string addition)
-    {
-        if (current.Length == 0) return addition;
-        if (addition.Length == 0) return current;
-        var left = current[^1];
-        var right = addition[0];
-        var needsSpace = !char.IsWhiteSpace(left) && !char.IsWhiteSpace(right) &&
-                         !SubtitlePunctuation.IsClosingCharacter(right) &&
-                         !SubtitlePunctuation.IsSentenceTerminator(right) &&
-                         !SubtitlePunctuation.IsComma(right) &&
-                         !SubtitlePunctuation.IsClauseTerminator(right) &&
-                         !IsCjk(left) && !IsCjk(right);
-        return needsSpace ? $"{current} {addition}" : current + addition;
-    }
-
-    private static bool IsCjk(char value) =>
-        value is >= '\u3040' and <= '\u9FFF' or >= '\uAC00' and <= '\uD7AF' or >= '\u3000' and <= '\u303F';
-
-    private sealed record TranslationItem(string Text, double EndSeconds, int SentenceId, bool IsDraft = false)
-    {
-        public static TranslationItem DraftMarker { get; } = new(string.Empty, 0, 0, IsDraft: true);
-    }
-
-    /// <summary>Provisional sentence text waiting for its live translation.</summary>
-    private sealed record DraftTranslation(string Text, string DisplayText, double EndSeconds, int SentenceId);
+    private sealed record DraftTranslation(string Text, string DisplayText, long? Start, long End, int SentenceId);
 }

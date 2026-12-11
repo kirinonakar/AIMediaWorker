@@ -54,24 +54,25 @@ internal sealed class CrispAsrLiveCaptionController : IAsyncDisposable
     {
         if (IsRunning) return;
         while (_audioQueue.Reader.TryRead(out _)) { }
-        var session = new CrispAsrLiveTranslateSession(options);
+        var session = new CrispAsrLiveTranslateSession(options, displayOnly: true);
         session.CaptionReceived += OnCaption;
         session.Failed += OnSessionFailed;
         _session = session;
         _cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _pump = Task.Run(() => PumpAsync(session, _cancellation.Token), CancellationToken.None);
+        var token = _cancellation.Token;
+        _pump = Task.Run(() => PumpAsync(session, token), CancellationToken.None);
         IsRunning = true;
         try
         {
             // Load the in-process ASR and Hy-MT3 chat models before capturing
             // audio so the first sentence is not lost while models load.
-            await session.StartAsync(cancellationToken).ConfigureAwait(false);
-            if (loopback) await _audio.StartLoopbackAsync(deviceId, cancellationToken).ConfigureAwait(false);
-            else await _audio.StartAsync(deviceId, cancellationToken).ConfigureAwait(false);
+            await session.StartAsync(token).ConfigureAwait(false);
+            if (loopback) await _audio.StartLoopbackAsync(deviceId, token).ConfigureAwait(false);
+            else await _audio.StartAsync(deviceId, token).ConfigureAwait(false);
         }
         catch
         {
-            await StopAsync(CancellationToken.None).ConfigureAwait(false);
+            if (ReferenceEquals(_session, session)) await StopAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
         }
     }
@@ -79,23 +80,25 @@ internal sealed class CrispAsrLiveCaptionController : IAsyncDisposable
     public async Task StopAsync(CancellationToken cancellationToken = default)
     {
         IsRunning = false;
-        await _audio.StopAsync().ConfigureAwait(false);
-        _cancellation?.Cancel();
-        if (_pump is not null)
-        {
-            try { await _pump.ConfigureAwait(false); }
-            catch (OperationCanceledException) { }
-        }
         var session = Interlocked.Exchange(ref _session, null);
-        if (session is not null)
+        var cancellation = Interlocked.Exchange(ref _cancellation, null);
+        var pump = Interlocked.Exchange(ref _pump, null);
+        cancellation?.Cancel();
+        try
         {
-            session.CaptionReceived -= OnCaption;
-            session.Failed -= OnSessionFailed;
-            await session.DisposeAsync().ConfigureAwait(false);
+            await _audio.StopAsync().ConfigureAwait(false);
+            if (pump is not null) await pump.ConfigureAwait(false);
         }
-        _cancellation?.Dispose();
-        _cancellation = null;
-        _pump = null;
+        finally
+        {
+            cancellation?.Dispose();
+            if (session is not null)
+            {
+                session.CaptionReceived -= OnCaption;
+                session.Failed -= OnSessionFailed;
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()

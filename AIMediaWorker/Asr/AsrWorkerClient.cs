@@ -20,8 +20,7 @@ public sealed class AsrWorkerClient : IAsrEngine
     private const long LiveWordIdleMicroseconds = 1_500_000;
     private static readonly TimeSpan LiveFlushPollInterval = TimeSpan.FromMilliseconds(200);
     private readonly object _lifecycleLock = new();
-    private readonly object _liveMonitorLock = new();
-    private readonly SemaphoreSlim _inferenceLock = new(1, 1);
+    private readonly NativeSessionGate _inferenceLock = new();
     private readonly CancellationTokenSource _liveMonitorCancellation = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _requests = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LiveStream> _streams = new(StringComparer.Ordinal);
@@ -31,7 +30,8 @@ public sealed class AsrWorkerClient : IAsrEngine
     private string? _alignerPath;
     private string _device = "auto";
     private Task? _liveMonitorTask;
-    private bool _disposed;
+    private volatile bool _disposed;
+    private Task? _disposeTask;
 
     public AsrWorkerState State { get; private set; } = AsrWorkerState.NotStarted;
     public event EventHandler<AsrWorkerState>? StateChanged;
@@ -220,7 +220,11 @@ public sealed class AsrWorkerClient : IAsrEngine
         var input = ResolveInput(path);
         var requestId = $"job-{Guid.NewGuid():N}";
         using var requestCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        if (!_requests.TryAdd(requestId, requestCancellation)) throw new InvalidOperationException($"Duplicate ASR request id: {requestId}");
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (!_requests.TryAdd(requestId, requestCancellation)) throw new InvalidOperationException($"Duplicate ASR request id: {requestId}");
+        }
 
         var token = requestCancellation.Token;
         SetState(AsrWorkerState.Busy);
@@ -280,14 +284,22 @@ public sealed class AsrWorkerClient : IAsrEngine
         return Task.CompletedTask;
     }
 
-    public Task<string> StartStreamingAsync(string language, CancellationToken cancellationToken = default)
+    public Task<string> StartStreamingAsync(string language, CancellationToken cancellationToken = default) =>
+        StartStreamingAsync(language, null, cancellationToken);
+
+    internal Task<string> StartStreamingAsync(string language, Func<AsrEvent, CancellationToken, Task>? onResult,
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        EnsureSessionLoaded();
         var streamId = $"stream-{Guid.NewGuid():N}";
-        if (!_streams.TryAdd(streamId, new LiveStream(streamId, language)))
-            throw new InvalidOperationException($"Duplicate ASR stream id: {streamId}");
-        EnsureLiveMonitor();
+        lock (_lifecycleLock)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            RequireSession();
+            if (!_streams.TryAdd(streamId, new LiveStream(streamId, language, onResult)))
+                throw new InvalidOperationException($"Duplicate ASR stream id: {streamId}");
+            _liveMonitorTask ??= Task.Run(() => MonitorLiveStreamsAsync(_liveMonitorCancellation.Token));
+        }
         SetState(AsrWorkerState.Busy);
         return Task.FromResult(streamId);
     }
@@ -331,6 +343,7 @@ public sealed class AsrWorkerClient : IAsrEngine
         await stream.DecodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
+            if (stream.Closed) return;
             await EmitLiveResultAsync(stream, snapshot, windowStart, "partial", cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -340,7 +353,13 @@ public sealed class AsrWorkerClient : IAsrEngine
         }
     }
 
-    public async Task StopStreamingAsync(string streamId, CancellationToken cancellationToken = default)
+    public Task StopStreamingAsync(string streamId, CancellationToken cancellationToken = default) =>
+        EndStreamAsync(streamId, flush: true, cancellationToken);
+
+    internal Task DiscardStreamAsync(string streamId) =>
+        EndStreamAsync(streamId, flush: false, CancellationToken.None);
+
+    private async Task EndStreamAsync(string streamId, bool flush, CancellationToken cancellationToken)
     {
         if (!_streams.TryGetValue(streamId, out var stream)) return;
         await stream.DecodeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -348,6 +367,7 @@ public sealed class AsrWorkerClient : IAsrEngine
         {
             if (!_streams.TryGetValue(streamId, out var active) || !ReferenceEquals(active, stream)) return;
             stream.Closed = true;
+            if (!flush) return;
             await stream.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
@@ -372,20 +392,12 @@ public sealed class AsrWorkerClient : IAsrEngine
     {
         if (State == AsrWorkerState.NotStarted && _session == 0) return;
         SetState(AsrWorkerState.Stopping);
-        foreach (var cancellation in _requests.Values) cancellation.Cancel();
+        CancelRequests();
 
         await _inferenceLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            nint session;
-            lock (_lifecycleLock)
-            {
-                session = _session;
-                _session = 0;
-            }
-            CrispAsrNative.CloseSession(session);
-            foreach (var stream in _streams.Values) stream.Closed = true;
-            _streams.Clear();
+            CloseSession();
         }
         finally
         {
@@ -395,24 +407,52 @@ public sealed class AsrWorkerClient : IAsrEngine
         if (!_disposed) SetState(AsrWorkerState.NotStarted);
     }
 
-    public async ValueTask DisposeAsync()
+    private void CancelRequests()
     {
-        if (_disposed) return;
-        _liveMonitorCancellation.Cancel();
-        var monitor = _liveMonitorTask;
-        if (monitor is not null)
+        // The iterator owns its CTS and can finish between the snapshot and Cancel.
+        foreach (var request in _requests.Values)
         {
-            try { await monitor.WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false); } catch { }
+            try { request.Cancel(); }
+            catch (ObjectDisposedException) { }
         }
-        _liveMonitorTask = null;
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        try { await ShutdownAsync(cancellation.Token).ConfigureAwait(false); } catch { }
-        _disposed = true;
-        foreach (var request in _requests.Values) request.Dispose();
-        _requests.Clear();
-        _inferenceLock.Dispose();
-        _liveMonitorCancellation.Dispose();
-        GC.SuppressFinalize(this);
+    }
+
+    private void CloseSession()
+    {
+        nint session;
+        lock (_lifecycleLock)
+        {
+            session = _session;
+            _session = 0;
+            foreach (var stream in _streams.Values) stream.Closed = true;
+            _streams.Clear();
+        }
+        CrispAsrNative.CloseSession(session);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_lifecycleLock)
+        {
+            _disposed = true;
+            return new(_disposeTask ??= DisposeCoreAsync(_inferenceLock.CloseAsync(CloseSession)));
+        }
+    }
+
+    private async Task DisposeCoreAsync(Task close)
+    {
+        try
+        {
+            _liveMonitorCancellation.Cancel();
+            CancelRequests();
+            if (_liveMonitorTask is not null) await _liveMonitorTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            _liveMonitorCancellation.Dispose();
+            await close.ConfigureAwait(false);
+            State = AsrWorkerState.NotStarted;
+        }
     }
 
     private async Task<IReadOnlyList<AsrSegment>> TranscribeChunkAsync(
@@ -458,6 +498,8 @@ public sealed class AsrWorkerClient : IAsrEngine
             ? []
             : await TranscribeChunkAsync(samples, 0, SamplesToMicroseconds(windowStartSample),
                 stream.Language, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_disposed || stream.Closed && eventName != "final") return;
         var text = SubtitleTextFlow.Join(segments.Select(segment => segment.Text));
         if (segments.Count > 0)
         {
@@ -481,6 +523,7 @@ public sealed class AsrWorkerClient : IAsrEngine
             Segment = segments.FirstOrDefault(),
             Segments = segments
         };
+        if (stream.OnResult is not null) await stream.OnResult(result, cancellationToken).ConfigureAwait(false);
         LiveResultReceived?.Invoke(this, result);
     }
 
@@ -697,14 +740,6 @@ public sealed class AsrWorkerClient : IAsrEngine
         return Path.Combine(AsrRuntimePaths.GetModelsDirectory(workerDirectory), Path.GetFileName(path));
     }
 
-    private void EnsureSessionLoaded()
-    {
-        lock (_lifecycleLock)
-        {
-            if (_session == 0) throw new AsrWorkerException("MODEL_NOT_LOADED", "Load the ASR model before starting recognition.");
-        }
-    }
-
     private nint RequireSession()
     {
         lock (_lifecycleLock)
@@ -776,23 +811,14 @@ public sealed class AsrWorkerClient : IAsrEngine
     // playback (including AV1 decoding and NVIDIA VSR).
     private static int NativeThreadCount => Math.Clamp(Environment.ProcessorCount / 4, 1, 2);
 
-    private void EnsureLiveMonitor()
-    {
-        lock (_liveMonitorLock)
-        {
-            if (_liveMonitorTask is not null) return;
-            _liveMonitorTask = Task.Run(() => MonitorLiveStreamsAsync(_liveMonitorCancellation.Token));
-        }
-    }
-
     private void SetState(AsrWorkerState state)
     {
-        if (State == state) return;
+        if (_disposed || State == state) return;
         State = state;
         StateChanged?.Invoke(this, state);
     }
 
-    private sealed class LiveStream(string id, string language)
+    private sealed class LiveStream(string id, string language, Func<AsrEvent, CancellationToken, Task>? onResult)
     {
         private long _lastAudioTimestamp = Stopwatch.GetTimestamp();
         private long _lastDecodeCompletedTimestamp = Stopwatch.GetTimestamp();
@@ -804,6 +830,7 @@ public sealed class AsrWorkerClient : IAsrEngine
         private int _closed;
 
         public string Id { get; } = id;
+        public Func<AsrEvent, CancellationToken, Task>? OnResult { get; } = onResult;
         public string Language { get; } = language;
         public SemaphoreSlim Gate { get; } = new(1, 1);
         public SemaphoreSlim DecodeGate { get; } = new(1, 1);

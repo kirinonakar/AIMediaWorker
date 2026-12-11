@@ -104,9 +104,8 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
     private const int ErrorBufferBytes = sizeof(int) + 256;
     private readonly IntPtr _session;
     private readonly IntPtr _error;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly NativeSessionGate _gate = new();
     private readonly string _targetLanguage;
-    private bool _disposed;
 
     private CrispAsrChatTranslator(IntPtr session, IntPtr error, string targetLanguage)
     {
@@ -173,7 +172,6 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
 
     private string TranslateCore(string text)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
         // Each sentence is an independent request; flushing the KV cache keeps
         // the previous sentence from leaking into the next translation.
         CrispAsrChatNative.ClearError(_error);
@@ -208,13 +206,11 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
         }
     }
 
-    public ValueTask DisposeAsync()
+    public ValueTask DisposeAsync() => new(_gate.CloseAsync(Close));
+
+    private void Close()
     {
-        if (_disposed) return ValueTask.CompletedTask;
-        _disposed = true;
-        if (_session != IntPtr.Zero) CrispAsrChatNative.crispasr_chat_close(_session);
-        if (_error != IntPtr.Zero) Marshal.FreeHGlobal(_error);
-        _gate.Dispose();
-        return ValueTask.CompletedTask;
+        try { CrispAsrChatNative.crispasr_chat_close(_session); }
+        finally { Marshal.FreeHGlobal(_error); }
     }
 }

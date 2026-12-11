@@ -53,7 +53,8 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     private static readonly TimeSpan AutomaticStartDelay = TimeSpan.FromSeconds(2);
     private readonly IAiWorkflowHost _host;
     private readonly MpvPlaybackEngine _playback;
-    private readonly AsrWorkerClient _asrEngine = new();
+    private CrispAsrModels? _models;
+    private long? _restartPosition;
     private readonly AiProgressTracker _combinedProgress = new();
     private readonly RemoteMediaDownloadService _remoteMediaDownloader = new();
     private CancellationTokenSource? _operationCancellation;
@@ -74,10 +75,10 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         _combinedProgress.ProgressChanged += OnCombinedProgressChanged;
     }
 
-    public AsrWorkerState AsrState => _asrEngine.State;
+    public AsrWorkerState AsrState => _models?.Asr.State ?? AsrWorkerState.NotStarted;
     public bool GenerateEnabled { get; private set; }
     public bool TranslateEnabled { get; private set; }
-    public bool IsSeekRestartPending => _seekRestartCancellation is not null;
+    public bool IsSeekRestartPending => _seekRestartCancellation is not null || _restartPosition.HasValue;
     private bool HasPendingSubtitleWork =>
         !_host.IsSubtitleDiscoveryPending && !_host.Document.HasCompletedFileSubtitles &&
         (GenerateEnabled && !_subtitleGenerationCompleted || TranslateEnabled && !_translationCompleted);
@@ -154,6 +155,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
 
     public void CancelPendingSeekRestart()
     {
+        _restartPosition = null;
         var cancellation = _seekRestartCancellation;
         _seekRestartCancellation = null;
         RefreshOperationMenus();
@@ -231,7 +233,17 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             await Task.Delay(AutomaticStartDelay, token);
             // Work may have finished while the seek debounce was pending.
             if (!HasPendingSubtitleWork) return;
-            await CancelPipelineForSeekAsync(token);
+            if (_pipelineTask is { IsCompleted: false } running)
+            {
+                if (_operationCancellation is not null)
+                {
+                    // The current pass owns the models until its last native call returns.
+                    _restartPosition = requestedStartMicroseconds;
+                    _operationCancellation.Cancel();
+                    return;
+                }
+                await running.WaitAsync(token);
+            }
             token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(_seekRestartCancellation, cancellation)) return;
             if (!HasPendingSubtitleWork) return;
@@ -246,16 +258,27 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         }
     }
 
-    private async Task CancelPipelineForSeekAsync(CancellationToken seekCancellationToken)
+    private async Task RunPipelineAsync(long? requestedStartMicroseconds, bool waitForMediaReady, bool continueExistingResults)
     {
-        var operation = _pipelineTask;
-        _operationCancellation?.Cancel();
-        if (operation is null || operation.IsCompleted) return;
-        try { await operation.WaitAsync(seekCancellationToken); }
-        catch (OperationCanceledException) when (!seekCancellationToken.IsCancellationRequested) { }
+        await using var models = new CrispAsrModels();
+        _models = models;
+        try
+        {
+            await RunPipelinePassAsync(requestedStartMicroseconds, waitForMediaReady, continueExistingResults);
+            while (_restartPosition is { } position)
+            {
+                _restartPosition = null;
+                await RunPipelinePassAsync(position, waitForMediaReady: false, continueExistingResults: false);
+            }
+        }
+        finally
+        {
+            _models = null;
+            RefreshOperationMenus();
+        }
     }
 
-    private async Task RunPipelineAsync(long? requestedStartMicroseconds, bool waitForMediaReady, bool continueExistingResults)
+    private async Task RunPipelinePassAsync(long? requestedStartMicroseconds, bool waitForMediaReady, bool continueExistingResults)
     {
         if (!HasPendingSubtitleWork) return;
         if (_operationCancellation is not null) return;
@@ -370,14 +393,15 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         _host.SetStatus(L("StatusStartingAsr"));
         var settings = _host.Settings;
         var runtimeDirectory = AsrRuntimePaths.GetCrispAsrRuntimeDirectory(settings.Asr.CrispAsrRuntimeDirectory);
-        await _asrEngine.StartAsync(runtimeDirectory, token);
+        var models = _models!;
         _host.SetStatus(L("StatusLoadingAsr"));
         var acceptingLoadProgress = true;
         var loadProgress = new Progress<AsrEvent>(update => { if (acceptingLoadProgress) UpdateAsrModelProgress(update); });
         try
         {
-            await _asrEngine.LoadModelAsync(settings.Asr.ModelPath!, settings.Asr.AlignerPath,
+            await models.LoadAsrAsync(runtimeDirectory, settings.Asr.ModelPath!, settings.Asr.AlignerPath,
                 settings.Asr.Device.ToString(), settings.Asr.Precision.ToString(), loadProgress, token);
+            token.ThrowIfCancellationRequested();
         }
         finally { acceptingLoadProgress = false; }
 
@@ -412,12 +436,16 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             return !translateGeneratedCues || track.Cues.All(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
         }
 
-        var translationQueue = Channel.CreateUnbounded<SubtitleCue>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+        var useCrispAsr = UseCrispAsrTranslation;
+        var translationQueue = useCrispAsr
+            ? Channel.CreateBounded<SubtitleCue>(new BoundedChannelOptions(LiveTranslationQueue.MaximumRequests)
+                { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait })
+            : Channel.CreateUnbounded<SubtitleCue>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         // The CrispASR engine keeps the fast file-based ASR flow and translates
         // each generated cue with the in-process Hy-MT3 chat model instead of a
         // cloud text LLM, so upcoming subtitles are ready ahead of playback.
-        var translationTask = UseCrispAsrTranslation
-            ? TranslateGeneratedCuesWithCrispAsrAsync(translationQueue.Reader, document, track, token)
+        var translationTask = useCrispAsr
+            ? TranslateGeneratedCuesWithCrispAsrAsync(translationQueue, document, track, token)
             : TranslateGeneratedCuesRealtimeAsync(translationQueue.Reader, document, track, token);
         var translatedCountResult = 0;
         var segmentation = settings.Subtitle.Segmentation;
@@ -427,7 +455,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var generationCompleted = false;
         try
         {
-            await foreach (var result in _asrEngine.TranscribeFileAsync(audio.Input, settings.Asr.Language,
+            await foreach (var result in models.Asr.TranscribeFileAsync(audio.Input, settings.Asr.Language,
                 settings.Asr.ChunkDurationSeconds, settings.Asr.UseVad, options, generationStart, token,
                 audio.StreamIndex, durationMicroseconds).ConfigureAwait(false))
             {
@@ -441,17 +469,25 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                     Text = segment.Text, Confidence = segment.Confidence,
                     Source = SubtitleCueSource.AutomaticSpeechRecognition
                 };
+                var added = false;
                 await DispatchSubtitleUiAsync(() =>
                 {
                     if (IsAlreadyGeneratedCue(track, segment)) return;
                     track.Cues.Add(cue);
-                    translationQueue.Writer.TryWrite(cue);
+                    added = true;
                     _host.ScheduleGeneratedSubtitleUiRefresh();
                 }, document, token);
+                // Saved cues must remain separate. Apply backpressure outside the UI callback.
+                if (added) await translationQueue.Writer.WriteAsync(cue, token).ConfigureAwait(false);
             }
             generationCompleted = true;
             // Preserve ASR completion even if seeking cancels the remaining translation.
             await DispatchSubtitleUiAsync(() => _subtitleGenerationCompleted = true, document, CancellationToken.None);
+        }
+        catch (ChannelClosedException) when (token.IsCancellationRequested)
+        {
+            // A cancelled consumer can close the channel before a blocked write observes its token.
+            throw new OperationCanceledException(token);
         }
         finally
         {
@@ -662,19 +698,19 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     /// translator changes, so upcoming subtitles are ready quickly.
     /// </summary>
     private async Task<int> TranslateGeneratedCuesWithCrispAsrAsync(
-        ChannelReader<SubtitleCue> reader, SubtitleDocument targetDocument, SubtitleTrack track,
+        Channel<SubtitleCue> queue, SubtitleDocument targetDocument, SubtitleTrack track,
         CancellationToken cancellationToken)
     {
         CrispAsrChatTranslator? translator = null;
         var translatedCount = 0;
         try
         {
-            await foreach (var cue in reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            await foreach (var cue in queue.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
             {
                 if (!TranslateEnabled) continue;
                 // Load Hy-MT3 lazily so generating subtitles without translation
                 // never touches the translation model.
-                translator ??= OpenCrispAsrTranslator();
+                translator ??= await GetCrispAsrTranslatorAsync(cancellationToken).ConfigureAwait(false);
                 var translated = await translator.TranslateAsync(cue.Text, cancellationToken).ConfigureAwait(false);
                 if (translated.Length == 0) continue;
                 translatedCount++;
@@ -687,7 +723,8 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         }
         finally
         {
-            if (translator is not null) await translator.DisposeAsync().ConfigureAwait(false);
+            // Release a producer blocked on a full queue if the translator fails.
+            queue.Writer.TryComplete();
         }
         await AppLog.WriteAsync("info", "translation", "TRANSLATION_BATCH_COMPLETED",
             $"Hy-MT3 translated {translatedCount} generated cues.");
@@ -788,7 +825,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         _host.EnableGeneratedSubtitleOverlay();
         var translatedBefore = track.Cues.Count(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
         SetTranslationProgressStatus(translatedBefore, track.Cues.Count);
-        await using var translator = OpenCrispAsrTranslator();
+        var translator = await GetCrispAsrTranslatorAsync(cancellationToken);
         var translated = 0;
         foreach (var cue in cues)
         {
@@ -997,12 +1034,12 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     private bool UseCrispAsrTranslation =>
         _host.Settings.Llm.MediaEngine == LiveTranslateMode.CrispAsrLiveTranslate;
 
-    private CrispAsrChatTranslator OpenCrispAsrTranslator()
+    private Task<CrispAsrChatTranslator> GetCrispAsrTranslatorAsync(CancellationToken cancellationToken)
     {
         // Validate the runtime and both GGUF files before the native chat
         // session is opened, so missing components surface as a clear error.
         var options = CrispAsrLiveTranslateOptions.Create(_host.Settings);
-        return CrispAsrChatTranslator.Open(options.RuntimeDirectory, options.TranslationModelPath, options.TargetLanguage);
+        return _models!.GetTranslatorAsync(options, cancellationToken);
     }
 
     private ILlmProvider CreateLlmProvider() =>
@@ -1075,17 +1112,19 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _combinedProgress.ProgressChanged -= OnCombinedProgressChanged;
-        try
+        // Only the subtitle pipeline owns native sessions. Keep the existing
+        // shutdown bound for remote summaries that ignore cancellation.
+        if (_summaryTask is { IsCompleted: false } && _pipelineTask is not { IsCompleted: false })
         {
-            await CancelAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            try { await CancelAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (TimeoutException exception)
+            {
+                await AppLog.WriteAsync("warning", "shutdown", "AI_PIPELINE_SHUTDOWN_TIMEOUT", exception.Message, exception);
+            }
         }
-        catch (TimeoutException exception)
-        {
-            await AppLog.WriteAsync("warning", "shutdown", "AI_PIPELINE_SHUTDOWN_TIMEOUT", exception.Message, exception);
-        }
+        else await CancelAsync();
         _operationCancellation?.Dispose();
         _operationCancellation = null;
-        await _asrEngine.DisposeAsync();
     }
 
     private enum AiRetryOperationKind { SubtitlePipeline, Summary }
