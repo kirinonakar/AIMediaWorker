@@ -63,7 +63,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     private Task? _summaryTask;
     private SummaryKind _activeSummaryKind = SummaryKind.Short;
     private AiRetryRequest? _retryableOperation;
-    private bool _subtitleGenerationCompleted;
+    private readonly SubtitleGenerationState _generation = new();
     private bool _translationCompleted;
 
     public AiWorkflowController(IAiWorkflowHost host, MpvPlaybackEngine playback, bool generateEnabled, bool translateEnabled)
@@ -79,9 +79,9 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     public bool GenerateEnabled { get; private set; }
     public bool TranslateEnabled { get; private set; }
     public bool IsSeekRestartPending => _seekRestartCancellation is not null || _restartPosition.HasValue;
-    private bool HasPendingSubtitleWork =>
+    private bool HasPendingSubtitleWork(long? requestedStartMicroseconds) =>
         !_host.IsSubtitleDiscoveryPending && !_host.Document.HasCompletedFileSubtitles &&
-        (GenerateEnabled && !_subtitleGenerationCompleted || TranslateEnabled && !_translationCompleted);
+        (GenerateEnabled && _generation.NeedsGeneration(requestedStartMicroseconds) || TranslateEnabled && !_translationCompleted);
 
     public void UpdateModes(bool generateEnabled, bool translateEnabled)
     {
@@ -91,7 +91,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
 
     public void ResetForMedia()
     {
-        _subtitleGenerationCompleted = false;
+        _generation.Reset();
         _translationCompleted = false;
     }
 
@@ -118,7 +118,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
 
     public void StartPipeline(long? requestedStartMicroseconds = null, bool waitForMediaReady = false, bool continueExistingResults = false)
     {
-        if (!HasPendingSubtitleWork) return;
+        if (!HasPendingSubtitleWork(requestedStartMicroseconds)) return;
         if (_pipelineTask is { IsCompleted: false } || _operationCancellation is not null) return;
         SetRetryableOperation(null);
         _pipelineTask = RunPipelineAsync(requestedStartMicroseconds, waitForMediaReady, continueExistingResults);
@@ -151,13 +151,14 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     public void ScheduleRestartAfterSeek(TimeSpan requestedPosition)
     {
         CancelPendingSeekRestart();
-        if (!HasPendingSubtitleWork) return;
+        var maximum = _playback.Duration > TimeSpan.Zero ? _playback.Duration : TimeSpan.MaxValue;
+        var position = requestedPosition < TimeSpan.Zero ? TimeSpan.Zero : requestedPosition > maximum ? maximum : requestedPosition;
+        var start = position.Ticks / 10;
+        if (!HasPendingSubtitleWork(start)) return;
         var cancellation = new CancellationTokenSource();
         _seekRestartCancellation = cancellation;
         RefreshOperationMenus();
-        var maximum = _playback.Duration > TimeSpan.Zero ? _playback.Duration : TimeSpan.MaxValue;
-        var position = requestedPosition < TimeSpan.Zero ? TimeSpan.Zero : requestedPosition > maximum ? maximum : requestedPosition;
-        _ = RestartAfterSeekAsync(cancellation, Math.Max(0, position.Ticks / 10));
+        _ = RestartAfterSeekAsync(cancellation, start);
     }
 
     public void CancelPendingSeekRestart()
@@ -237,9 +238,9 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var token = cancellation.Token;
         try
         {
-            await Task.Delay(AutomaticStartDelay, token);
-            // Work may have finished while the seek debounce was pending.
-            if (!HasPendingSubtitleWork) return;
+            // Coalesce slider changes without imposing the media-open delay.
+            await Task.Delay(TimeSpan.FromMilliseconds(100), token);
+            if (!HasPendingSubtitleWork(requestedStartMicroseconds)) return;
             if (_pipelineTask is { IsCompleted: false } running)
             {
                 if (_operationCancellation is not null)
@@ -253,7 +254,6 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             }
             token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(_seekRestartCancellation, cancellation)) return;
-            if (!HasPendingSubtitleWork) return;
             StartPipeline(requestedStartMicroseconds);
         }
         catch (OperationCanceledException) { }
@@ -287,9 +287,9 @@ internal sealed class AiWorkflowController : IAsyncDisposable
 
     private async Task RunPipelinePassAsync(long? requestedStartMicroseconds, bool waitForMediaReady, bool continueExistingResults)
     {
-        if (!HasPendingSubtitleWork) return;
+        if (!HasPendingSubtitleWork(requestedStartMicroseconds)) return;
         if (_operationCancellation is not null) return;
-        var generate = GenerateEnabled && !_subtitleGenerationCompleted;
+        var generate = GenerateEnabled && _generation.NeedsGeneration(requestedStartMicroseconds);
         var translate = TranslateEnabled && !_translationCompleted;
         if (!generate && !translate) return;
         if (_playback.CurrentSource is not { } source ||
@@ -326,7 +326,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 if (!string.Equals(_playback.CurrentSource, source, StringComparison.OrdinalIgnoreCase) ||
                     _playback.State is not (PlaybackState.Playing or PlaybackState.Paused)) return;
             }
-            if (!HasPendingSubtitleWork) return;
+            if (!HasPendingSubtitleWork(requestedStartMicroseconds)) return;
             var startMicroseconds = waitForMediaReady ? 0 : requestedStartMicroseconds ?? _host.CurrentPlaybackPositionMicroseconds;
             var preserveExisting = continueExistingResults || requestedStartMicroseconds.HasValue && !waitForMediaReady;
             if (generate)
@@ -350,14 +350,15 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 {
                     // Live captions arrive while the file plays, so generation only
                     // completes once the stream reaches the end of the audio.
-                    _subtitleGenerationCompleted = await GenerateLiveSubtitlesAsync(
+                    if (!preserveExisting) startMicroseconds = Math.Max(startMicroseconds, _host.CurrentPlaybackPositionMicroseconds);
+                    _translationCompleted = await GenerateLiveSubtitlesAsync(
                         source, startMicroseconds, token, preserveExisting);
-                    _translationCompleted = _subtitleGenerationCompleted;
+                    if (_translationCompleted) _generation.CompleteFrom(startMicroseconds);
                 }
                 else
                 {
                     _translationCompleted = await GenerateSubtitlesAsync(source, startMicroseconds, token, preserveExisting);
-                    _subtitleGenerationCompleted = true;
+                    _generation.CompleteFrom(startMicroseconds);
                 }
             }
             if (!liveGeneration && TranslateEnabled && !_translationCompleted)
@@ -478,6 +479,13 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var generationCompleted = false;
         try
         {
+            // A cancelled translation queue may have left the current cue untranslated.
+            if (preserveExisting && translateGeneratedCues)
+            {
+                foreach (var existing in track.Cues.Where(c => c.EndMicroseconds > startMicroseconds &&
+                    c.StartMicroseconds < generationStart && string.IsNullOrWhiteSpace(c.TranslatedText)).ToArray())
+                    await translationQueue.Writer.WriteAsync(existing, token);
+            }
             await foreach (var result in models.Asr.TranscribeFileAsync(audio.Input, settings.Asr.Language,
                 settings.Asr.ChunkDurationSeconds, settings.Asr.UseVad, options, generationStart, token,
                 audio.StreamIndex, durationMicroseconds).ConfigureAwait(false))
@@ -496,7 +504,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 await DispatchSubtitleUiAsync(() =>
                 {
                     if (IsAlreadyGeneratedCue(track, segment)) return;
-                    track.Cues.Add(cue);
+                    track.InsertChronologically(cue);
                     added = true;
                     _host.ScheduleGeneratedSubtitleUiRefresh();
                 }, document, token);
@@ -505,7 +513,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             }
             generationCompleted = true;
             // Preserve ASR completion even if seeking cancels the remaining translation.
-            await DispatchSubtitleUiAsync(() => _subtitleGenerationCompleted = true, document, CancellationToken.None);
+            await DispatchSubtitleUiAsync(() => _generation.CompleteFrom(startMicroseconds), document, token);
         }
         catch (ChannelClosedException) when (token.IsCancellationRequested)
         {
@@ -595,7 +603,6 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var sourceLanguage = string.Equals(_host.Settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
             ? null
             : LiveTranslateLanguages.TryResolve(_host.Settings.Asr.Language, out var languageCode) ? languageCode : null;
-        var liveStart = Math.Max(startMicroseconds, _host.CurrentPlaybackPositionMicroseconds);
         // Translation-only display has no interim source text to show, so stream
         // further ahead of playback; the translation is then usually ready when the
         // dialogue is actually heard instead of seconds behind it.
@@ -603,7 +610,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             ? 2_000_000L
             : GeminiLivePlaybackCaptionController.DefaultLeadMicroseconds;
         var options = new GeminiLivePlaybackOptions(
-            ffmpeg, audio.Input, audio.StreamIndex, liveStart, apiKey, model, targetLanguage, sourceLanguage,
+            ffmpeg, audio.Input, audio.StreamIndex, startMicroseconds, apiKey, model, targetLanguage, sourceLanguage,
             () => _host.CurrentPlaybackPositionMicroseconds,
             () => _playback.State,
             message => _ = AppLog.WriteAsync("info", "captions", "GEMINI_LIVE_PLAYBACK", message),
@@ -625,7 +632,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                     if (liveUpdate.IsFinal || ShouldShowLiveCaption(liveUpdate.Cue))
                         _host.ShowLiveSubtitle(liveUpdate.Cue);
                     if (!liveUpdate.IsFinal || IsAlreadyGeneratedCue(track, liveUpdate.Cue)) return;
-                    InsertLiveCue(track, liveUpdate.Cue);
+                    track.InsertChronologically(liveUpdate.Cue);
                     document.MarkDirty();
                     _host.ScheduleGeneratedSubtitleUiRefresh();
                 }, document, token, DispatcherQueuePriority.Normal).ConfigureAwait(false);
@@ -776,7 +783,8 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var cues = track.Cues
             .Where(cue => string.IsNullOrWhiteSpace(cue.TranslatedText) &&
                           (includeAllMissing || cue.EndMicroseconds > startMicroseconds))
-            .OrderBy(cue => cue.StartMicroseconds)
+            .OrderBy(cue => cue.EndMicroseconds <= startMicroseconds)
+            .ThenBy(cue => cue.StartMicroseconds)
             .ToArray();
         _host.SetSubtitleDisplayMode(SubtitleDisplayMode.Translation, refreshOverlay: false);
         if (cues.Length == 0)
@@ -832,7 +840,8 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var cues = track.Cues
             .Where(cue => string.IsNullOrWhiteSpace(cue.TranslatedText) &&
                           (includeAllMissing || cue.EndMicroseconds > startMicroseconds))
-            .OrderBy(cue => cue.StartMicroseconds)
+            .OrderBy(cue => cue.EndMicroseconds <= startMicroseconds)
+            .ThenBy(cue => cue.StartMicroseconds)
             .ToArray();
         _host.SetSubtitleDisplayMode(SubtitleDisplayMode.Translation, refreshOverlay: false);
         if (cues.Length == 0)
@@ -1097,15 +1106,6 @@ internal sealed class AiWorkflowController : IAsyncDisposable
     private bool ShouldShowLiveCaption(SubtitleCue cue) =>
         _host.CurrentSubtitleDisplayMode != SubtitleDisplayMode.Translation ||
         !string.IsNullOrWhiteSpace(cue.TranslatedText);
-
-    private static void InsertLiveCue(SubtitleTrack track, SubtitleCue cue)
-    {
-        // Live cues arrive in order while playing forward; a restart after a rewind
-        // can add slightly earlier cues, so keep the list sorted for cue lookup.
-        var index = track.Cues.Count;
-        while (index > 0 && track.Cues[index - 1].StartMicroseconds > cue.StartMicroseconds) index--;
-        track.Cues.Insert(index, cue);
-    }
 
     private static bool IsAlreadyGeneratedCue(SubtitleTrack track, long startMicroseconds,
         long endMicroseconds, string text)

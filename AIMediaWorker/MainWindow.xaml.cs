@@ -955,6 +955,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         {
             Interlocked.Exchange(ref _generatedSubtitleUiRefreshQueued, 0);
             DrawTimeline();
+            RefreshGeneratedSubtitleOsd(CurrentPlaybackPositionMicroseconds);
             // The native ASS track is refreshed once when generation/translation
             // completes. Keeping this UI refresh local prevents every incoming cue
             // from asking mpv to rebuild its subtitle renderer.
