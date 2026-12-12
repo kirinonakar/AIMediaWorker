@@ -54,7 +54,9 @@ public static class AsrSubtitleSegmenter
             if (index + 1 < segments.Count && IsJapanesePrefixFragment(segment, segments[index + 1], options))
                 segment = JoinPrefixSegments(segment, segments[++index], options);
 
-            if (result.Count > 0 && TryRepairJapaneseClause(result[^1], segment, options, out var left, out var right))
+            if (result.Count > 0 &&
+                (TryRebalanceJapaneseCues(result[^1], segment, options, out var left, out var right) ||
+                 TryRepairJapaneseClause(result[^1], segment, options, out left, out right)))
             {
                 result[^1] = left;
                 if (right is not null) result.Add(right);
@@ -72,6 +74,54 @@ public static class AsrSubtitleSegmenter
         }
 
         return result;
+    }
+
+    private static bool TryRebalanceJapaneseCues(AsrSegment previous, AsrSegment next, NormalizedOptions options,
+        out AsrSegment left, out AsrSegment? right)
+    {
+        left = previous;
+        right = next;
+        var text = previous.Text;
+        if (text.Length == 0 || next.Text.Length == 0 || !HasUnfinishedJapaneseText(text) ||
+            next.StartMicroseconds < previous.StartMicroseconds ||
+            next.StartMicroseconds - previous.EndMicroseconds > Math.Max(options.MinimumCueMicroseconds, options.SilenceSplitMicroseconds))
+            return false;
+
+        if (SubtitlePunctuation.IsShortJapaneseLead(text) && IsNoSpaceCjk(next.Text[0]) &&
+            CanJoinJapaneseFragments(previous, next, options, false))
+        {
+            left = JoinSegments(previous, next);
+            right = null;
+            return true;
+        }
+
+        // A hard cut can leave only the last few kana in the second cue.
+        // Move the whole clause, keeping the original word times on both sides.
+        var insideWord = SubtitlePunctuation.IsKatakana(text[^1]) && SubtitlePunctuation.IsKatakana(next.Text[0]);
+        if (!insideWord && text.Length <= next.Text.Length) return false;
+        for (var i = text.Length - 2; i >= 5; i--)
+        {
+            if (text[i] is not ('、' or '，' or '､') || char.IsWhiteSpace(text[i + 1])) continue;
+            if (!insideWord && Math.Abs(i + 1 - (text.Length - i - 1 + next.Text.Length)) >= text.Length - next.Text.Length)
+                continue;
+            if (TryMoveSuffix(previous, next, i + 1, options, out left, out right)) return true;
+        }
+
+        if (!insideWord) return false;
+        var start = text.Length;
+        while (start > 0 && SubtitlePunctuation.IsKatakana(text[start - 1])) start--;
+        return start > 0 && TryMoveSuffix(previous, next, start, options, out left, out right);
+    }
+
+    private static bool TryMoveSuffix(AsrSegment previous, AsrSegment next, int offset, NormalizedOptions options,
+        out AsrSegment left, out AsrSegment? right)
+    {
+        (left, var suffix) = SplitClause(previous, offset);
+        right = next;
+        if (suffix is null || left.EndMicroseconds - left.StartMicroseconds < options.MinimumCueMicroseconds ||
+            !CanJoinJapaneseFragments(suffix, next, options, false)) return false;
+        right = JoinSegments(suffix, next);
+        return true;
     }
 
     // Native chunks and hard duration limits can strand して、 at the
@@ -531,7 +581,8 @@ public static class AsrSubtitleSegmenter
     {
         if (desiredEnd >= text.Length) return text.Length;
         for (var index = desiredEnd; index > start; index--)
-            if (char.IsWhiteSpace(text[index - 1]) || ",，、;；".Contains(text[index - 1]))
+            if ((char.IsWhiteSpace(text[index - 1]) || ",，、;；".Contains(text[index - 1])) &&
+                !SubtitlePunctuation.IsShortJapaneseLead(text.AsSpan(start, index - start)))
                 return index;
         return desiredEnd;
     }

@@ -9,6 +9,15 @@ public static class SubtitlePunctuation
     public const string ClosingCharacters = ")]}>」』】》）〕〉］｝】”’\"'";
 
     public static bool IsSentenceTerminator(char character) => SentenceTerminators.Contains(character);
+    internal static bool IsShortJapaneseLead(ReadOnlySpan<char> text)
+    {
+        text = text.Trim();
+        return text.Length is >= 2 and <= 5 && IsComma(text[^1]) &&
+            text.IndexOfAnyInRange('\u3041', '\u30ff') >= 0;
+    }
+
+    internal static bool IsKatakana(char c) => c is >= '\u30a1' and <= '\u30fa' or 'ー';
+
     internal static bool IsJapaneseClauseEnding(ReadOnlySpan<char> text) =>
         text is "して" or "した" or "し" or "されて" or "になって" or "となって" or "であって";
 

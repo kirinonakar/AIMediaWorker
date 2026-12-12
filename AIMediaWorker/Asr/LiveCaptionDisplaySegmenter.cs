@@ -27,7 +27,8 @@ public static class LiveCaptionDisplaySegmenter
         for (var index = 0; index < normalized.Length; index++)
         {
             var sentenceEnd = SubtitlePunctuation.IsSentenceTerminator(normalized, index);
-            var commaBoundary = japanese && SubtitlePunctuation.IsComma(normalized[index]);
+            var commaBoundary = japanese && SubtitlePunctuation.IsComma(normalized[index]) &&
+                !SubtitlePunctuation.IsShortJapaneseLead(normalized.AsSpan(start, index + 1 - start));
             if (!sentenceEnd && !commaBoundary) continue;
             while (index + 1 < normalized.Length &&
                 (sentenceEnd && SubtitlePunctuation.IsSentenceTerminator(normalized[index + 1]) ||
@@ -65,6 +66,11 @@ public static class LiveCaptionDisplaySegmenter
             .Order())
         {
             var localBoundary = boundary - unitAbsoluteStart;
+            if (SubtitlePunctuation.IsShortJapaneseLead(unit.AsSpan(localStart..localBoundary))) continue;
+            if (SubtitlePunctuation.IsKatakana(unit[localBoundary - 1]) &&
+                (SubtitlePunctuation.IsKatakana(unit[localBoundary]) ||
+                 (unit.Length - localStart <= MaximumJapaneseChunkCharacters &&
+                  unit[localBoundary] is 'に' or 'が' or 'は' or 'を' or 'で' or 'の' or 'と'))) continue;
             if (SubtitlePunctuation.IsComma(unit[^1]) &&
                 SubtitlePunctuation.IsJapaneseClauseEnding(unit.AsSpan(localBoundary..^1).TrimStart())) continue;
             AddBoundedJapaneseChunks(output, unit[localStart..localBoundary]);
@@ -98,7 +104,10 @@ public static class LiveCaptionDisplaySegmenter
         while (maximum > minimum && SubtitlePunctuation.IsComma(text[^1]) &&
             (SubtitlePunctuation.IsJapaneseClauseEnding(text.AsSpan(maximum..^1)) ||
              text.AsSpan(maximum..^1) is "て" or "た" or "")) maximum--;
-        return maximum;
+        var wordStart = maximum;
+        while (wordStart > minimum && SubtitlePunctuation.IsKatakana(text[wordStart - 1]) &&
+            SubtitlePunctuation.IsKatakana(text[wordStart])) wordStart--;
+        return wordStart > minimum ? wordStart : maximum;
     }
 
     private static IReadOnlySet<int> FindSegmentBoundaries(string text, IReadOnlyList<AsrSegment>? segments)

@@ -6,6 +6,53 @@ public sealed class AsrSegmentationTests
 {
     private static readonly AsrSegmentationOptions DefaultOptions = new(1, 6, 2, 24, 0.6, 20);
 
+    [Theory]
+    [InlineData("コロシア", "ムにはあるからね。")]
+    [InlineData("コロシアム", "にはあるからね。")]
+    public void JapaneseHardCutMovesBackToTimedClause(string head, string tail)
+    {
+        const string first = "人気があるとギャラリーから課金アイテムがもらえるとか";
+        const string second = "対戦が有利になる仕組みが";
+        AsrWord[] words =
+        [
+            new() { Text = first, StartMicroseconds = 264_280_000, EndMicroseconds = 267_400_000 },
+            new() { Text = second, StartMicroseconds = 267_960_000, EndMicroseconds = 269_640_000 },
+            new() { Text = head, StartMicroseconds = 269_640_000, EndMicroseconds = 270_280_000 },
+            new() { Text = tail, StartMicroseconds = 270_280_000, EndMicroseconds = 271_160_000 }
+        ];
+        var source = new AsrSegment { Text = first + "、" + second + head + tail, Words = words,
+            StartMicroseconds = words[0].StartMicroseconds, EndMicroseconds = words[^1].EndMicroseconds };
+        var result = AsrSubtitleSegmenter.Segment([source], DefaultOptions);
+        Assert.Equal([first + "、", second + head + tail], result.Select(c => c.Text));
+        Assert.Equal(267_400_000, result[0].EndMicroseconds);
+        Assert.Equal(267_960_000, result[1].StartMicroseconds);
+        Assert.Equal(words, result.SelectMany(c => c.Words!));
+        Assert.Equal(result.Select(c => c.Text), LiveCaptionDisplaySegmenter.Split(source.Text, "ja",
+            [new() { Text = first + "、" + second + head }, new() { Text = tail }]));
+    }
+
+    [Fact]
+    public void ShortJapaneseLeadStaysWithSpeechAcrossChunks()
+    {
+        var lead = new AsrSegment { Text = "ちょ、", EndMicroseconds = 300_000 };
+        var speech = new AsrSegment { Text = "膨大でエチチとか言わないでくださいよ。", StartMicroseconds = 400_000, EndMicroseconds = 3_200_000 };
+        var stream = new AsrSubtitleStreamSegmenter(DefaultOptions);
+        Assert.Empty(stream.Append([lead]));
+        Assert.Equal(lead.Text + speech.Text, Assert.Single(stream.Append([speech])).Text);
+        Assert.Equal(lead.Text + speech.Text, Assert.Single(LiveCaptionDisplaySegmenter.Split(lead.Text + speech.Text, "ja", [lead, speech])));
+        Assert.Equal(2, AsrSubtitleSegmenter.Segment([lead, speech with { StartMicroseconds = 2_000_000 }], DefaultOptions).Count);
+    }
+
+    [Fact]
+    public void KatakanaWordMovesTogetherWithoutComma()
+    {
+        var result = AsrSubtitleSegmenter.Segment([
+            new() { Text = "対戦が有利になる仕組みがコロシア", EndMicroseconds = 3_000_000 },
+            new() { Text = "ムにはあるからね。", StartMicroseconds = 3_000_000, EndMicroseconds = 5_000_000 }
+        ], DefaultOptions);
+        Assert.Equal(["対戦が有利になる仕組みが", "コロシアムにはあるからね。"], result.Select(c => c.Text));
+    }
+
     [Fact]
     public void LiveJapaneseClauseKeepsEndingEvenAtNativeBoundary()
     {
