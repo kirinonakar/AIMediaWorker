@@ -149,6 +149,7 @@ public sealed class LlmSettings
     public LiveTranslateMode LiveTranslate { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
     // Engine for video/audio playback subtitles and batch subtitle jobs: local
     // ASR plus a text LLM, local ASR plus in-process Hy-MT3, or Gemini Live.
+    public bool HyMtSubtitleContext { get; set; }
     public LiveTranslateMode MediaEngine { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
     // Engine for Windows captions and camera live captions.
     public LiveTranslateMode CaptionEngine { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;

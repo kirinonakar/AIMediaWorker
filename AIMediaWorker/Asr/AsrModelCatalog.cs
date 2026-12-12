@@ -20,9 +20,9 @@ public static class AsrModelCatalog
     public const string Transcribe2NanoId = "cohere-transcribe-2.0-nano";
 
     // Q8_0 matches the precision the installer has used for local models.
-    private const string Qwen3Url = "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/main/qwen3-asr-1.7b-q8_0.gguf?download=true";
-    private const string Transcribe2Url = "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/main/cohere-transcribe-2-q8_0.gguf?download=true";
-    private const string Transcribe2NanoUrl = "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/main/cohere-transcribe-2-nano-q8_0.gguf?download=true";
+    private const string Qwen3Url = "https://huggingface.co/cstr/qwen3-asr-1.7b-GGUF/resolve/4ce923c5130a538937b4e692d97f80e92414aea7/qwen3-asr-1.7b-q8_0.gguf?download=true";
+    private const string Transcribe2Url = "https://huggingface.co/cstr/cohere-transcribe-2.0-GGUF/resolve/22225efed010d41d55c7b6e188111088fab07be4/cohere-transcribe-2-q8_0.gguf?download=true";
+    private const string Transcribe2NanoUrl = "https://huggingface.co/cstr/cohere-transcribe-2.0-nano-GGUF/resolve/e6ea048e799a67d0d41085ccb48d72f34a6aaecb/cohere-transcribe-2-nano-q8_0.gguf?download=true";
 
     public static AsrModelDefinition[] Models { get; } =
     [

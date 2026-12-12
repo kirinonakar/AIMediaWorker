@@ -96,9 +96,12 @@ Open **Settings → Automatic speech recognition** and choose **Install**. The i
 - **CrispASR runtime** → `asr-worker\crispasr`
 - **Selected ASR model** → `asr-worker\models`, `Cohere-Transcribe-2-Q8_0.gguf` by default, or `Qwen3-ASR-1.7B-Q8_0.gguf` / `Cohere-Transcribe-2-Nano-Q8_0.gguf` when another model is selected
 - **Qwen3 forced aligner** → `qwen3-forced-aligner-0.6b-q8_0.gguf`, downloaded only for the Qwen3 model; the Cohere models provide native word timestamps
+- **Silero VAD** → `ggml-silero-v6.2.0.bin` when VAD is checked during installation
 - **Hy-MT3 translation model** → `Hy-MT3-1.8B-Q8_0.gguf`, used by the local Hy-MT3 translation engine
 
-The `asr-worker` folder defaults to `asr-worker` beside the executable, and leaving the **asr-worker folder** box empty keeps that default. Pointing the box at another folder makes the runtime, FFmpeg, and models load from (and install into) that folder instead. A system `PATH` FFmpeg still takes priority and is not downloaded again.
+The `asr-worker` folder defaults to `asr-worker` beside the executable, and leaving the **asr-worker folder** box empty keeps that default. Pointing the box at another folder makes the runtime, FFmpeg, and models load from (and install into) that folder instead. If FFmpeg is already on PATH, installation skips the FFmpeg download. Decoding checks the worker folder first.
+
+Automatic installation pins the model revisions and verifies SHA-256 and size before unpacking archives or publishing models. It also checks GGUF architecture and the individual runtime DLLs and FFmpeg executables. An interrupted transfer keeps a partial download for the next installation attempt. A server that ignores byte ranges restarts the transfer from zero. Updates replace a complete runtime directory. A loaded runtime stays active until the next startup verifies and activates its staged replacement. Manually supplied FFmpeg builds and programs on PATH remain the user's responsibility.
 
 The remaining fields in the same section configure the ASR model, forced aligner (Qwen3 only), runtime directory, device (`Auto` or `Cpu`), precision (`Auto`; the GGUF fixes it), VAD, language, and chunk duration.
 
@@ -142,7 +145,11 @@ asr-worker/
    └─ cublasLt64_*.dll
 ```
 
-Offline processing extracts bounded chunks, applies a native amplitude gate when VAD is enabled, restores global microsecond timestamps, uses the forced aligner when the selected model needs one, and emits subtitles before the complete file finishes. The live path uses a bounded rolling PCM window because the C ABI is consumed through synchronous session calls.
+With VAD enabled, file and batch recognition use [Silero VAD](https://huggingface.co/ggml-org/whisper-vad) to skip silence and seek gaps near chunk boundaries. On an older installation, run **Install** with VAD checked to add the model. If unavailable, the energy gate remains active. Continuous speech uses the quietest 100 ms window near the limit. Live capture retains its rolling PCM window and energy gate.
+
+For authenticated WebDAV and HTTP media, the app checks byte-range support and gives FFmpeg a temporary loopback URL. The app supplies credentials to the original server. Servers without usable byte ranges require a temporary full download. The network timeout applies to response headers and each stalled body read.
+
+Concurrent jobs using the same local model and device share a native session. Calls to each session run sequentially. Hy-MT3 generation can stop at a native callback. In-flight ASR calls and older chat runtimes finish their current call before releasing resources.
 
 ## AI engines
 
@@ -160,6 +167,8 @@ Every AI feature reads its own engine menu at the top of **Settings → Automati
 
 Batch jobs always transcribe with the local ASR model: the video/audio/batch engine only selects whether the generated cues are translated by Hy-MT3 or by the text LLM.
 
+**Use previous subtitles for Hy-MT3 (experimental)** is off by default. File and batch translation can include up to three recent source cues from the previous 12 seconds. The translator resets its cache for each request. Live capture always translates independently.
+
 **Translation language** (Settings → LLM) applies to every engine. The local LLM receives the text as entered, Hy-MT3 receives the matching English language name in its prompt, and Gemini Live Translate maps it to a BCP-47 code.
 
 ## Gemini 4 Live Translate
@@ -170,13 +179,13 @@ Select it in any engine menu above, set the **Gemini Live model** (default `gemi
 
 ### Video playback
 
-During playback the selected audio track is decoded to 16 kHz mono PCM16 and streamed to the session in 100 ms messages paced to the playback clock, so the model hears the same audio the viewer hears and every translated segment is pushed to the overlay as soon as it arrives.
+During playback the selected audio track is decoded to 16 kHz mono PCM16 and streamed to the session in 100 ms messages paced to the playback clock, with early captions held until their estimated start time.
 
-- Interim hypotheses are shown immediately and replaced when the Live API revises them, the same way Windows captions behave. Only finalized segments are recorded as cues.
-- **Translation** display keeps the previous caption until the translation arrives, so untranslated source text never flashes at the start of a line. **Original** and **Original + translation** display show the recognized text immediately.
+- Interim hypotheses are replaced when the Live API revises them, the same way Windows captions behave. Only finalized segments are recorded as cues.
+- **Translation** display keeps the previous caption until the translation arrives, so untranslated source text never flashes at the start of a line. **Original** and **Original + translation** display can show recognized text before the translation arrives.
 - Recorded cues use the offsets reported by the Live API, with locally detected speech regions as a fallback. Cues are kept in time order and de-duplicated, so watching a section again does not duplicate the timeline. Save them with the normal SRT/VTT/ASS commands.
-- Skipping forward or back restarts the stream at the new position, stopping playback keeps the session ready for the next play, and a dropped session reconnects automatically before continuing from the current position.
-- Translation-only display streams audio slightly further ahead of playback so translations are ready when the dialogue is heard. This lead is tuned in `GeminiLivePlaybackCaptionController`.
+- Skipping forward or back restarts the stream at the new position, stopping playback keeps the session ready for the next play, and a dropped session retries up to five times. The controller preserves the failed packet and replays up to three seconds of unfinalized audio. The retry budget resets after 30 seconds of stable streaming.
+- Audio starts 2 seconds ahead in translation-only mode and 600 ms ahead otherwise. When source timing is available, a moving average of observed translation delays adjusts the lead between 600 ms and 3 seconds.
 - Audio-only files show the same captions on the album art surface, because mpv's OSD is bound to the hidden video window. Caption font, size, colors, and bottom margin follow the subtitle settings.
 
 ### Windows and camera captions

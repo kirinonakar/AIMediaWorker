@@ -169,7 +169,7 @@ public sealed partial class BatchSubtitleWindow : Window
                     if (crispAsr)
                     {
                         // Hy-MT3 runs in-process through the CrispASR DLL chat API.
-                        crispTranslator = CrispAsrCueTranslator.Open(settings);
+                        crispTranslator = await Task.Run(() => CrispAsrCueTranslator.Open(settings), token);
                         translator = crispTranslator;
                     }
                     else
@@ -182,6 +182,7 @@ public sealed partial class BatchSubtitleWindow : Window
                 await using var engine = new AsrWorkerClient();
             var progress = new InlineProgress<BatchSubtitleUpdate>(update => DispatcherQueue.TryEnqueue(() =>
             {
+                if (token.IsCancellationRequested) return;
                 if (update.Path is null)
                 {
                     StatusText.Text = L("BatchLoading");

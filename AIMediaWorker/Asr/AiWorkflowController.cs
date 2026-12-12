@@ -124,11 +124,18 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         _pipelineTask = RunPipelineAsync(requestedStartMicroseconds, waitForMediaReady, continueExistingResults);
     }
 
+    private void RequestCancellation()
+    {
+        if (_operationCancellation is null) return;
+        if (_pipelineTask is { IsCompleted: false }) _host.SetStatus(L("StatusAiCancelling"));
+        _operationCancellation.Cancel();
+    }
+
     public async Task CancelAsync()
     {
         CancelPendingSeekRestart();
         var operations = new[] { _pipelineTask, _summaryTask };
-        _operationCancellation?.Cancel();
+        RequestCancellation();
         foreach (var operation in operations)
         {
             if (operation is null || operation.IsCompleted) continue;
@@ -170,7 +177,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         if (_operationCancellation is null) return;
         var kind = _summaryTask is { IsCompleted: false } ? AiRetryOperationKind.Summary : AiRetryOperationKind.SubtitlePipeline;
         SetRetryableOperation(new AiRetryRequest(kind, _activeSummaryKind, _host.Document, _playback.CurrentSource));
-        _operationCancellation.Cancel();
+        RequestCancellation();
     }
 
     public async Task RetryAsync()
@@ -239,7 +246,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 {
                     // The current pass owns the models until its last native call returns.
                     _restartPosition = requestedStartMicroseconds;
-                    _operationCancellation.Cancel();
+                    RequestCancellation();
                     return;
                 }
                 await running.WaitAsync(token);
@@ -307,6 +314,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         var combineProgress = generate && translate;
         if (combineProgress) _combinedProgress.Begin();
         string? temporaryInput = null;
+        RemoteMediaStream? remote = null;
         var translating = false;
         try
         {
@@ -323,13 +331,20 @@ internal sealed class AiWorkflowController : IAsyncDisposable
             var preserveExisting = continueExistingResults || requestedStartMicroseconds.HasValue && !waitForMediaReady;
             if (generate)
             {
-                if (!File.Exists(source) && _host.CurrentHttpHeaders is { Count: > 0 } headers)
+                if (!File.Exists(source) && _playback.GetSelectedAudioTrack()?.IsExternal != true &&
+                    _host.CurrentHttpHeaders is { Count: > 0 } headers)
                 {
                     _host.SetStatus(L("StatusPreparingRemoteAsr"));
-                    temporaryInput = await _remoteMediaDownloader.DownloadAsync(
-                        source, headers, _host.Settings.Network.Proxy, _host.Settings.Network.TimeoutSeconds, token,
-                        _host.CreateRemoteMediaHttpHandler());
-                    source = temporaryInput;
+                    var network = _host.Settings.Network;
+                    remote = await RemoteMediaStream.TryOpenAsync(source, headers, network.Proxy,
+                        network.TimeoutSeconds, token, _host.CreateRemoteMediaHttpHandler());
+                    if (remote is not null) source = remote.Input;
+                    else
+                    {
+                        temporaryInput = await _remoteMediaDownloader.DownloadAsync(source, headers, network.Proxy,
+                            network.TimeoutSeconds, token, _host.CreateRemoteMediaHttpHandler());
+                        source = temporaryInput;
+                    }
                 }
                 if (liveTranslate)
                 {
@@ -368,6 +383,14 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         }
         finally
         {
+            if (remote is not null)
+            {
+                try { await remote.DisposeAsync(); }
+                catch (Exception error)
+                {
+                    await AppLog.WriteAsync("warning", "asr", "REMOTE_STREAM_CLOSE_ERROR", error.Message, error);
+                }
+            }
             if (temporaryInput is not null)
                 try { File.Delete(temporaryInput); }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
@@ -701,6 +724,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         Channel<SubtitleCue> queue, SubtitleDocument targetDocument, SubtitleTrack track,
         CancellationToken cancellationToken)
     {
+        var history = _host.Settings.Llm.HyMtSubtitleContext ? new HyMtSubtitleContext() : null;
         CrispAsrChatTranslator? translator = null;
         var translatedCount = 0;
         try
@@ -711,7 +735,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
                 // Load Hy-MT3 lazily so generating subtitles without translation
                 // never touches the translation model.
                 translator ??= await GetCrispAsrTranslatorAsync(cancellationToken).ConfigureAwait(false);
-                var translated = await translator.TranslateAsync(cue.Text, cancellationToken).ConfigureAwait(false);
+                var translated = await translator.TranslateAsync(cue.Text, cancellationToken, history?.Advance(cue)).ConfigureAwait(false);
                 if (translated.Length == 0) continue;
                 translatedCount++;
                 var batch = new TranslationBatch(
@@ -825,12 +849,13 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         _host.EnableGeneratedSubtitleOverlay();
         var translatedBefore = track.Cues.Count(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
         SetTranslationProgressStatus(translatedBefore, track.Cues.Count);
+        var contexts = _host.Settings.Llm.HyMtSubtitleContext ? HyMtSubtitleContext.Build(track.Cues) : null;
         var translator = await GetCrispAsrTranslatorAsync(cancellationToken);
         var translated = 0;
         foreach (var cue in cues)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var text = await translator.TranslateAsync(cue.Text, cancellationToken).ConfigureAwait(false);
+            var text = await translator.TranslateAsync(cue.Text, cancellationToken, contexts?.GetValueOrDefault(cue.Id)).ConfigureAwait(false);
             if (text.Length == 0) continue;
             translated++;
             var batch = new TranslationBatch(

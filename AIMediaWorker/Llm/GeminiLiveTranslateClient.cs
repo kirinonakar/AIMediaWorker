@@ -16,13 +16,29 @@ public sealed record GeminiLiveTranscription(
 /// <summary>A speech activity boundary reported with its audio offset.</summary>
 public sealed record GeminiLiveVoiceActivity(bool IsStart, long AudioOffsetMicroseconds);
 
+internal interface IGeminiPlaybackSession : IAsyncDisposable
+{
+    event EventHandler<GeminiLiveTranscription>? InputTranscriptionReceived;
+    event EventHandler<GeminiLiveTranscription>? OutputTranscriptionReceived;
+    event EventHandler<GeminiLiveVoiceActivity>? VoiceActivityReceived;
+    event EventHandler? TurnCompleted;
+    event EventHandler<Exception>? Failed;
+    event EventHandler<string?>? Disconnected;
+
+    bool IsOpen { get; }
+    Task ConnectAsync(string apiKey, string model, string targetLanguageCode, string? sourceLanguageCode, CancellationToken cancellationToken);
+    Task SendAudioAsync(ReadOnlyMemory<byte> pcm16, CancellationToken cancellationToken);
+    Task SendAudioStreamEndAsync(CancellationToken cancellationToken);
+    Task DisconnectAsync(CancellationToken cancellationToken);
+}
+
 /// <summary>
 /// Streams 16 kHz mono PCM16 audio to the Gemini Live API. With Gemini 4 Live
 /// Translate the same session returns the recognized source speech (input
 /// transcription) and the translated transcript (output transcription), so live
 /// captions need neither the local ASR model nor a separate text translation.
 /// </summary>
-public sealed class GeminiLiveTranslateClient : IAsyncDisposable
+public sealed class GeminiLiveTranslateClient : IGeminiPlaybackSession
 {
     public const string DefaultModel = "gemini-4-live-translate";
     private const string Endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -39,7 +55,7 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
     public event EventHandler<Exception>? Failed;
     public event EventHandler<string?>? Disconnected;
 
-    public bool IsOpen => _socket.State == WebSocketState.Open;
+    public bool IsOpen => _socket.State == WebSocketState.Open && _receiveTask is { IsCompleted: false };
 
     public async Task ConnectAsync(
         string apiKey,
@@ -68,7 +84,7 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
 
     public async Task SendAudioAsync(ReadOnlyMemory<byte> pcm16, CancellationToken cancellationToken = default)
     {
-        if (pcm16.IsEmpty || _socket.State != WebSocketState.Open) return;
+        if (pcm16.IsEmpty) return;
         var message = new JsonObject
         {
             ["realtimeInput"] = new JsonObject
@@ -84,7 +100,7 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
         await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_socket.State != WebSocketState.Open) return;
+            if (!IsOpen) throw new WebSocketException("Gemini Live is no longer connected.");
             await SendPayloadAsync(payload, cancellationToken).ConfigureAwait(false);
         }
         finally { _sendGate.Release(); }
@@ -93,12 +109,12 @@ public sealed class GeminiLiveTranslateClient : IAsyncDisposable
     /// <summary>Flushes buffered audio so the final utterance is transcribed.</summary>
     public async Task SendAudioStreamEndAsync(CancellationToken cancellationToken = default)
     {
-        if (_socket.State != WebSocketState.Open) return;
+        if (!IsOpen) throw new WebSocketException("Gemini Live is no longer connected.");
         var payload = Encoding.UTF8.GetBytes("{\"realtimeInput\":{\"audioStreamEnd\":true}}");
         await _sendGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (_socket.State != WebSocketState.Open) return;
+            if (!IsOpen) throw new WebSocketException("Gemini Live is no longer connected.");
             await SendPayloadAsync(payload, cancellationToken).ConfigureAwait(false);
         }
         finally { _sendGate.Release(); }

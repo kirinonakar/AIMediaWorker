@@ -24,7 +24,7 @@ public sealed class AsrWorkerClient : IAsrEngine
     private readonly CancellationTokenSource _liveMonitorCancellation = new();
     private readonly ConcurrentDictionary<string, CancellationTokenSource> _requests = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, LiveStream> _streams = new(StringComparer.Ordinal);
-    private nint _session;
+    private NativeModelLease? _session;
     private string? _runtimeDirectory;
     private string? _modelPath;
     private string? _alignerPath;
@@ -145,17 +145,19 @@ public sealed class AsrWorkerClient : IAsrEngine
             Message = $"Loading {Path.GetFileName(resolvedModelPath)} with CrispASR"
         });
 
-        nint newSession = 0;
+        NativeModelLease? newSession = null;
         try
         {
             var threadCount = NativeThreadCount;
             await _inferenceLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                newSession = await Task.Run(() =>
-                    CrispAsrNative.OpenSession(resolvedModelPath, threadCount, useGpu), cancellationToken).ConfigureAwait(false);
+                newSession = await Task.Run(() => NativeModelLease.Acquire(useGpu ? "asr-gpu" : "asr-cpu",
+                    resolvedModelPath, () => CrispAsrNative.OpenSession(resolvedModelPath, threadCount, useGpu),
+                    CrispAsrNative.CloseSession), cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
 
-                nint previousSession;
+                NativeModelLease? previousSession;
                 lock (_lifecycleLock)
                 {
                     previousSession = _session;
@@ -163,9 +165,9 @@ public sealed class AsrWorkerClient : IAsrEngine
                     _modelPath = resolvedModelPath;
                     _alignerPath = model.UsesQwen3Aligner ? resolvedAlignerPath : null;
                     _device = device;
-                    newSession = 0;
+                    newSession = null;
                 }
-                CrispAsrNative.CloseSession(previousSession);
+                previousSession?.Dispose();
             }
             finally
             {
@@ -184,17 +186,17 @@ public sealed class AsrWorkerClient : IAsrEngine
         }
         catch (OperationCanceledException)
         {
-            CrispAsrNative.CloseSession(newSession);
+            newSession?.Dispose();
             throw;
         }
         catch (AsrWorkerException)
         {
-            CrispAsrNative.CloseSession(newSession);
+            newSession?.Dispose();
             throw;
         }
         catch (Exception exception)
         {
-            CrispAsrNative.CloseSession(newSession);
+            newSession?.Dispose();
             throw new AsrWorkerException("MODEL_LOAD_ERROR", exception.Message);
         }
         finally
@@ -237,10 +239,10 @@ public sealed class AsrWorkerClient : IAsrEngine
             var ffmpeg = AsrRuntimePaths.TryGetFfmpegPath(_runtimeDirectory) ?? "ffmpeg";
             var decoded = AsrAudioDecoder.DecodeAsync(ffmpeg, input, startMicroseconds,
                 chunkSamples, audioStreamIndex, token);
-            await foreach (var chunk in ReadFileChunksAsync(decoded, chunkSamples, token).ConfigureAwait(false))
+            await foreach (var (chunk, speech) in ReadFileChunksAsync(decoded, chunkSamples, useVad, token).ConfigureAwait(false))
             {
                 token.ThrowIfCancellationRequested();
-                var segments = !useVad || AsrSpeechDetector.HasSpeech(chunk)
+                var segments = speech
                     ? await TranscribeChunkAsync(chunk, processedSamples, startMicroseconds, language, token).ConfigureAwait(false)
                     : [];
                 foreach (var segment in segmenter.Append(segments))
@@ -390,14 +392,14 @@ public sealed class AsrWorkerClient : IAsrEngine
 
     public async Task ShutdownAsync(CancellationToken cancellationToken = default)
     {
-        if (State == AsrWorkerState.NotStarted && _session == 0) return;
+        if (State == AsrWorkerState.NotStarted && _session is null) return;
         SetState(AsrWorkerState.Stopping);
         CancelRequests();
 
         await _inferenceLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            CloseSession();
+            await Task.Run(CloseSession).ConfigureAwait(false);
         }
         finally
         {
@@ -419,15 +421,15 @@ public sealed class AsrWorkerClient : IAsrEngine
 
     private void CloseSession()
     {
-        nint session;
+        NativeModelLease? session;
         lock (_lifecycleLock)
         {
             session = _session;
-            _session = 0;
+            _session = null;
             foreach (var stream in _streams.Values) stream.Closed = true;
             _streams.Clear();
         }
-        CrispAsrNative.CloseSession(session);
+        session?.Dispose();
     }
 
     public ValueTask DisposeAsync()
@@ -469,9 +471,10 @@ public sealed class AsrWorkerClient : IAsrEngine
             var alignerPath = _alignerPath;
             var normalizedLanguage = NormalizeLanguage(language);
             var threadCount = NativeThreadCount;
-            return await Task.Run(() =>
+            return await session.RunAsync(handle =>
             {
-                var nativeSegments = CrispAsrNative.Transcribe(session, samples, normalizedLanguage);
+                var nativeSegments = CrispAsrNative.Transcribe(handle, samples, normalizedLanguage);
+                cancellationToken.ThrowIfCancellationRequested();
                 return MapSegments(nativeSegments, samples, absoluteSampleOffset, startMicroseconds, alignerPath, threadCount,
                     exception => WorkerLog?.Invoke(this, $"CrispASR forced alignment fallback: {exception.Message}"));
             }, cancellationToken).ConfigureAwait(false);
@@ -740,11 +743,11 @@ public sealed class AsrWorkerClient : IAsrEngine
         return Path.Combine(AsrRuntimePaths.GetModelsDirectory(workerDirectory), Path.GetFileName(path));
     }
 
-    private nint RequireSession()
+    private NativeModelLease RequireSession()
     {
         lock (_lifecycleLock)
         {
-            if (_session == 0) throw new AsrWorkerException("MODEL_NOT_LOADED", "Load the ASR model before starting recognition.");
+            if (_session is null) throw new AsrWorkerException("MODEL_NOT_LOADED", "Load the ASR model before starting recognition.");
             return _session;
         }
     }
@@ -756,30 +759,62 @@ public sealed class AsrWorkerClient : IAsrEngine
 
     private const int FileChunkSilenceWindowSamples = SampleRate / 10;
     private const int FileChunkSilenceSearchSamples = SampleRate * 2;
-    /// <summary>
-    /// Collects decoded audio into fixed-size file chunks, but splits at the
-    /// quietest 100 ms window near the limit so a word is not cut at the 30 s
-    /// boundary. Even during continuous speech this selects the least energetic
-    /// point instead of always cutting at the exact limit.
-    /// </summary>
-    private static async IAsyncEnumerable<float[]> ReadFileChunksAsync(
-        IAsyncEnumerable<float[]> decoded, int chunkSamples,
+    private async IAsyncEnumerable<(float[] Samples, bool Speech)> ReadFileChunksAsync(
+        IAsyncEnumerable<float[]> decoded, int chunkSamples, bool useVad,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
+        var model = Path.Combine(AsrRuntimePaths.GetModelsDirectory(_runtimeDirectory), AsrInstallationService.SileroFileName);
+        var silero = useVad && await AsrInstallationService.Silero.MatchesAsync(model, cancellationToken).ConfigureAwait(false);
         var pending = new List<float>(chunkSamples * 2);
-        await foreach (var chunk in decoded.ConfigureAwait(false))
+        await using var audio = decoded.GetAsyncEnumerator(cancellationToken);
+        var eof = false;
+        while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            pending.AddRange(chunk);
-            while (pending.Count >= chunkSamples)
+            if (!eof && pending.Count < chunkSamples)
             {
-                var split = FindFileChunkBoundary(pending, chunkSamples);
-                var samples = pending.GetRange(0, split).ToArray();
-                pending.RemoveRange(0, split);
-                yield return samples;
+                if (await audio.MoveNextAsync().ConfigureAwait(false)) pending.AddRange(audio.Current);
+                else eof = true;
+                continue;
             }
+            if (pending.Count == 0) yield break;
+            var samples = pending.GetRange(0, Math.Min(chunkSamples, pending.Count)).ToArray();
+            (int Start, int End)[]? regions = null;
+            if (silero)
+            {
+                try
+                {
+                    regions = await Task.Run(() => CrispAsrNative.DetectSpeech(model, samples), cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is EntryPointNotFoundException or InvalidDataException)
+                {
+                    silero = false;
+                    WorkerLog?.Invoke(this, $"Using energy gate: {ex.Message}");
+                }
+            }
+            var split = eof || regions is { Length: 0 } ? samples.Length :
+                FindSpeechGap(regions, samples.Length) ?? FindFileChunkBoundary(samples, samples.Length);
+            if (split < samples.Length) samples = samples[..split];
+            pending.RemoveRange(0, split);
+            var speech = regions is null ? !useVad || AsrSpeechDetector.HasSpeech(samples) :
+                regions.Any(region => region.Start < split);
+            yield return (samples, speech);
         }
-        if (pending.Count > 0) yield return pending.ToArray();
+    }
+
+    internal static int? FindSpeechGap((int Start, int End)[]? regions, int limit)
+    {
+        if (regions is null || regions.Length == 0) return null;
+        var minimum = Math.Max(limit / 2, limit - FileChunkSilenceSearchSamples);
+        var next = limit;
+        for (var i = regions.Length - 1; i >= 0; i--)
+        {
+            var end = Math.Max(minimum, regions[i].End);
+            if (next - end >= SampleRate / 20) return (next + end) / 2;
+            next = regions[i].Start;
+        }
+        return next - minimum >= SampleRate / 20 ? (next + minimum) / 2 : null;
     }
 
     internal static int FindFileChunkBoundary(IReadOnlyList<float> samples, int preferredEnd)

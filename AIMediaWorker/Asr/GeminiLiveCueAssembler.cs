@@ -22,6 +22,9 @@ public sealed class GeminiLiveCueAssembler(string? sourceLanguageCode = null, st
     private long? _activityStart;
     private bool _translationFinished;
 
+    internal long? CurrentSourceStart => _sourceStart ?? _interimStart ?? _activityStart;
+    internal long? LatestSourceEnd => _interimEnd ?? _sourceEnd ?? (_voiceRegions.Count > 0 ? _voiceRegions[^1].End : null);
+
     public void AddInput(GeminiLiveTranscription transcription)
     {
         if (string.IsNullOrWhiteSpace(transcription.Text))

@@ -77,6 +77,13 @@ internal static class CrispAsrChatNative
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void crispasr_chat_close(IntPtr session);
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal delegate bool ContinueGeneration(IntPtr user);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void crispasr_chat_set_abort_callback(IntPtr session, ContinueGeneration? callback, IntPtr user);
+
     internal static string ReadError(IntPtr error)
     {
         if (error == IntPtr.Zero) return string.Empty;
@@ -96,18 +103,18 @@ internal static class CrispAsrChatNative
 
 /// <summary>
 /// Loads the Hy-MT3 GGUF through CrispASR's chat API and translates sentences
-/// without starting a helper process. One session is shared by all requests,
-/// which the native side serializes internally.
+/// without starting a helper process. The model lease serializes reset and
+/// generation together across all users of the same native session.
 /// </summary>
 internal sealed class CrispAsrChatTranslator : IAsyncDisposable
 {
     private const int ErrorBufferBytes = sizeof(int) + 256;
-    private readonly IntPtr _session;
+    private readonly NativeModelLease _session;
     private readonly IntPtr _error;
     private readonly NativeSessionGate _gate = new();
     private readonly string _targetLanguage;
 
-    private CrispAsrChatTranslator(IntPtr session, IntPtr error, string targetLanguage)
+    private CrispAsrChatTranslator(NativeModelLease session, IntPtr error, string targetLanguage)
     {
         _session = session;
         _error = error;
@@ -129,17 +136,18 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
             parameters.MicroBatchSize = 512;
             parameters.GpuLayers = -1;
             parameters.Threads = Math.Clamp(Environment.ProcessorCount / 2, 2, 8);
-            var session = CrispAsrChatNative.crispasr_chat_open(modelPath, in parameters, error);
-            if (session == IntPtr.Zero)
+            var language = LiveTranslateLanguages.ToEnglishName(targetLanguageCode);
+            var session = NativeModelLease.Acquire("chat", modelPath, () =>
             {
+                var handle = CrispAsrChatNative.crispasr_chat_open(modelPath, in parameters, error);
+                if (handle != IntPtr.Zero) return handle;
                 var message = CrispAsrChatNative.ReadError(error);
                 throw new AsrWorkerException("TRANSLATION_MODEL_LOAD_ERROR",
                     string.IsNullOrWhiteSpace(message)
                         ? $"CrispASR could not load the translation model '{modelPath}'."
                         : message);
-            }
-            return new CrispAsrChatTranslator(session, error,
-                LiveTranslateLanguages.ToEnglishName(targetLanguageCode));
+            }, CrispAsrChatNative.crispasr_chat_close);
+            return new CrispAsrChatTranslator(session, error, language);
         }
         catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException)
         {
@@ -154,7 +162,7 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
         }
     }
 
-    public async Task<string> TranslateAsync(string text, CancellationToken cancellationToken = default)
+    public async Task<string> TranslateAsync(string text, CancellationToken cancellationToken = default, string? context = null)
     {
         if (string.IsNullOrWhiteSpace(text)) return string.Empty;
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -162,7 +170,28 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
         {
             // The native generate call blocks the calling thread, so run it on
             // the pool instead of the subtitle/UI thread.
-            return await Task.Run(() => TranslateCore(text), cancellationToken).ConfigureAwait(false);
+            return await _session.RunAsync(handle =>
+            {
+                // Register before generate. Registering from Cancel would block on the session mutex.
+                CrispAsrChatNative.ContinueGeneration callback = _ => !cancellationToken.IsCancellationRequested;
+                var registered = false;
+                try
+                {
+                    try
+                    {
+                        CrispAsrChatNative.crispasr_chat_set_abort_callback(handle, callback, IntPtr.Zero);
+                        registered = true;
+                    }
+                    catch (EntryPointNotFoundException) { } // Older manual runtime, drain the current call.
+                    cancellationToken.ThrowIfCancellationRequested();
+                    return TranslateCore(handle, text, context, cancellationToken);
+                }
+                finally
+                {
+                    if (registered) CrispAsrChatNative.crispasr_chat_set_abort_callback(handle, null, IntPtr.Zero);
+                    GC.KeepAlive(callback);
+                }
+            }, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -170,12 +199,12 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
         }
     }
 
-    private string TranslateCore(string text)
+    private string TranslateCore(nint handle, string text, string? context, CancellationToken token)
     {
         // Each sentence is an independent request; flushing the KV cache keeps
         // the previous sentence from leaking into the next translation.
         CrispAsrChatNative.ClearError(_error);
-        if (CrispAsrChatNative.crispasr_chat_reset(_session, _error) != 0)
+        if (CrispAsrChatNative.crispasr_chat_reset(handle, _error) != 0)
         {
             var resetMessage = CrispAsrChatNative.ReadError(_error);
             throw new AsrWorkerException("TRANSLATION_ERROR",
@@ -187,11 +216,14 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
         parameters.MaxTokens = 256;
         parameters.RepeatPenalty = 1f;
         var prompt = $"Translate the following segment into {_targetLanguage}, without additional explanation.\n\n{text}";
+        if (!string.IsNullOrWhiteSpace(context))
+            prompt = $"Previous dialogue for reference only:\n{context}\n\nTranslate only the next subtitle into {_targetLanguage}, without additional explanation.\n\n{text}";
         var messages = new[] { new CrispAsrChatNative.Message { Role = "user", Content = prompt } };
         var result = CrispAsrChatNative.crispasr_chat_generate(
-            _session, messages, (nuint)messages.Length, in parameters, _error);
+            handle, messages, (nuint)messages.Length, in parameters, _error);
         if (result == IntPtr.Zero)
         {
+            token.ThrowIfCancellationRequested();
             var message = CrispAsrChatNative.ReadError(_error);
             throw new AsrWorkerException("TRANSLATION_ERROR",
                 string.IsNullOrWhiteSpace(message) ? "CrispASR returned no translation." : message);
@@ -210,7 +242,7 @@ internal sealed class CrispAsrChatTranslator : IAsyncDisposable
 
     private void Close()
     {
-        try { CrispAsrChatNative.crispasr_chat_close(_session); }
+        try { _session.Dispose(); }
         finally { Marshal.FreeHGlobal(_error); }
     }
 }

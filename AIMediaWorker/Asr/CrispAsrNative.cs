@@ -98,6 +98,38 @@ internal static class CrispAsrNative
     [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void crispasr_align_result_free(nint result);
 
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int crispasr_vad_slices([MarshalAs(UnmanagedType.LPUTF8Str)] string model,
+        [In] float[] pcm, int count, int sampleRate, float threshold, int minSpeechMs, int minSilenceMs,
+        int paddingMs, float maxChunkSeconds, int threads, out nint spans);
+
+    [DllImport(LibraryName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void crispasr_vad_free(nint spans);
+
+    internal static (int Start, int End)[] DetectSpeech(string model, float[] pcm)
+    {
+        const int rate = AsrAudioDecoder.SampleRate;
+        var count = crispasr_vad_slices(model, pcm, pcm.Length, rate, 0.45f, 120, 180, 60, 30f, 2, out var spans);
+        try
+        {
+            if (count < 0 || count > 1000 || count > 0 && spans == 0)
+                throw new InvalidDataException($"CrispASR VAD failed ({count}).");
+            if (count == 0) return [];
+            var seconds = new float[count * 2];
+            Marshal.Copy(spans, seconds, 0, seconds.Length);
+            var regions = new (int, int)[count];
+            for (var i = 0; i < count; i++)
+            {
+                var start = Math.Clamp((int)Math.Round(seconds[i * 2] * rate), 0, pcm.Length);
+                var end = Math.Clamp((int)Math.Round(seconds[i * 2 + 1] * rate), 0, pcm.Length);
+                if (end <= start) throw new InvalidDataException("Invalid VAD timestamps.");
+                regions[i] = (start, end);
+            }
+            return regions;
+        }
+        finally { if (spans != 0) crispasr_vad_free(spans); }
+    }
+
     public static string? LoadedRuntimeDirectory
     {
         get

@@ -12,14 +12,20 @@ namespace AIMediaWorker.Asr;
 internal sealed class CrispAsrCueTranslator : ISubtitleBatchTranslator, IAsyncDisposable
 {
     private readonly CrispAsrChatTranslator _translator;
+    private readonly bool _useContext;
 
-    private CrispAsrCueTranslator(CrispAsrChatTranslator translator) => _translator = translator;
+    private CrispAsrCueTranslator(CrispAsrChatTranslator translator, bool useContext)
+    {
+        _translator = translator;
+        _useContext = useContext;
+    }
 
     public static CrispAsrCueTranslator Open(AppSettings settings)
     {
         var options = CrispAsrLiveTranslateOptions.Create(settings);
         return new CrispAsrCueTranslator(
-            CrispAsrChatTranslator.Open(options.RuntimeDirectory, options.TranslationModelPath, options.TargetLanguage));
+            CrispAsrChatTranslator.Open(options.RuntimeDirectory, options.TranslationModelPath, options.TargetLanguage),
+            settings.Llm.HyMtSubtitleContext);
     }
 
     public async Task<IReadOnlyDictionary<Guid, string>> TranslateAsync(
@@ -32,12 +38,13 @@ internal sealed class CrispAsrCueTranslator : ISubtitleBatchTranslator, IAsyncDi
         CancellationToken cancellationToken = default)
     {
         var input = cues.OrderBy(cue => cue.StartMicroseconds).ThenBy(cue => cue.EndMicroseconds).ToArray();
+        var contexts = _useContext ? HyMtSubtitleContext.Build(contextCues ?? input) : null;
         var result = new Dictionary<Guid, string>();
         var completed = 0;
         foreach (var cue in input)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var translated = await _translator.TranslateAsync(cue.Text, cancellationToken).ConfigureAwait(false);
+            var translated = await _translator.TranslateAsync(cue.Text, cancellationToken, contexts?.GetValueOrDefault(cue.Id)).ConfigureAwait(false);
             if (translated.Length == 0) continue;
             result[cue.Id] = translated;
             completed++;

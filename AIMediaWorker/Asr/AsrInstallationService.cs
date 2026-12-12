@@ -1,7 +1,7 @@
 using System.Formats.Tar;
 using System.Diagnostics;
 using System.IO.Compression;
-using System.Net;
+using System.Security.Cryptography;
 using System.Net.Http;
 
 namespace AIMediaWorker.Asr;
@@ -14,11 +14,11 @@ public sealed class AsrInstallationService
     // AsrModelCatalog. Every entry is a single GGUF that CrispASR opens through
     // its session ABI; the similarly named ggml-org Qwen3 file is a llama.cpp
     // qwen3vl + mmproj pair and cannot be consumed by CrispASR.
-    private const string AlignerModelUrl = "https://huggingface.co/cstr/qwen3-forced-aligner-0.6b-GGUF/resolve/main/qwen3-forced-aligner-0.6b-q8_0.gguf?download=true";
+    private const string AlignerModelUrl = "https://huggingface.co/cstr/qwen3-forced-aligner-0.6b-GGUF/resolve/1ec5110602ccab18c878ddebedab0891e290a95c/qwen3-forced-aligner-0.6b-q8_0.gguf?download=true";
 
     // Hy-MT3 1.8B Q8_0 is the translation chat LLM loaded by the in-process
     // CrispASR chat API for the CrispASR translation mode.
-    public const string TranslationModelUrl = "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q8_0.gguf?download=true";
+    public const string TranslationModelUrl = "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/02969629feae5b30a9c084179517a5de188f8862/Hy-MT3-1.8B-Q8_0.gguf?download=true";
 
     // The pinned CrispASR release. The archive contains the complete bin folder,
     // including the CUDA and ggml DLLs required by crispasr.dll.
@@ -31,12 +31,53 @@ public sealed class AsrInstallationService
 
     // Gyan's Windows build is linked from ffmpeg.org's Windows download page.
     // The ZIP is used so extraction does not require a third-party 7-Zip install.
-    private const string FfmpegArchiveUrl = "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.1-essentials_build.zip";
+    private const string FfmpegArchiveUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.0.1/ffmpeg-9.0.1-essentials_build.zip";
 
-    private static readonly HttpClient SharedHttp = new(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All })
+    private static readonly VerifiedDownload Runtime = new(CrispAsrArchiveUrl, 1112357898,
+        "df745bec2e95013c6c31ba2cb53fef7dce8ad91c8adfb9daf445253a53873b34");
+    private static readonly VerifiedDownload Ffmpeg = new(FfmpegArchiveUrl, 111253802,
+        "fec81ae03971d9dd4be3ebe02e263bd2ec1d789483f931bdba5f5715e65da2e9");
+    private static readonly VerifiedDownload Aligner = new(AlignerModelUrl, 985594624,
+        "539df5dd0fe1721e378ac13bfac9a26b1260dafb62d892c518c1f21244762636", "qwen3asr");
+    internal const string SileroFileName = "ggml-silero-v6.2.0.bin";
+    internal static readonly VerifiedDownload Silero = new(
+        $"https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/{SileroFileName}",
+        885098, "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987");
+    internal static readonly VerifiedDownload Translation = new(TranslationModelUrl, 1908528448,
+        "03e246991a57d31fe01ac203331e032eabd327ffd0098e570411b811f6119af8", "hunyuan-dense");
+
+    internal static VerifiedDownload ModelDownload(AsrModelDefinition model) => model.Id switch
     {
-        Timeout = Timeout.InfiniteTimeSpan
+        AsrModelCatalog.Qwen3Id => new(model.DownloadUrl, 2506723200,
+            "9851ab996591a2d0cb0efb216002764b509c86bd40c95e613d7b65b8e69c8a6e", model.Architecture),
+        AsrModelCatalog.Transcribe2Id => new(model.DownloadUrl, 2313732064,
+            "4f9e7fa9b5af1f4f993d6984f2218ffa38502a8578dc821f99aecefbea561820", model.Architecture),
+        AsrModelCatalog.Transcribe2NanoId => new(model.DownloadUrl, 504498240,
+            "190d17c4cc5eb57cea55d4b8dae41ec1c033c6f7e8a7bd1efcd526d0cc4e9037", model.Architecture),
+        _ => throw new ArgumentException("Unknown ASR model.", nameof(model))
     };
+
+    private static readonly Dictionary<string, string> RuntimeHashes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["crispasr.dll"] = "1af86127711df1548ead27245d0f80fc3a4e6e72aec06c0e1b6a5898a5bcf2a1",
+        ["whisper.dll"] = "1af86127711df1548ead27245d0f80fc3a4e6e72aec06c0e1b6a5898a5bcf2a1",
+        ["cublas64_12.dll"] = "0a60a7ecbf906f7f3842826fecaf412f1587ff6269729339245a1ec224364161",
+        ["cublasLt64_12.dll"] = "a21ddfc1c9cd090ab07d2c6aad235aa4f15fe60fe896d5db28adf7a279c09ef3",
+        ["cudart64_12.dll"] = "9d9b868955149875ac4ef43442aaaa8913d4a7b3e4d6dd60ee871626aa045768",
+        ["ggml-base.dll"] = "fe59ea573dc7e3179e21406845c6bb605d4890815952c17b6a4393699729abca",
+        ["ggml-cpu.dll"] = "48eea3b0765da49a4bcf0d37b230ce3ccbf963f12a096f3478ea646211cba18b",
+        ["ggml-cuda.dll"] = "5760887b264985104a9de4aad46715fcc677d3ab5455c66128e7295dfd0ecdad",
+        ["ggml.dll"] = "96d895cd8c9b0d6249fe7c8cbab0f77ee7c96217780874edfd2ac0d9f4a0a440"
+    };
+
+    private static readonly Dictionary<string, string> FfmpegHashes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["ffmpeg.exe"] = "72a489eccd008c2ec2c0a5856c5c75bc3d8bbfa90166c4566865c246445e6aa3",
+        ["ffplay.exe"] = "39a9ba4f207fe9eecfb094e632998c29e1da88a5d5d23d0b8b71a357a7c47eb5",
+        ["ffprobe.exe"] = "19202b23c0043f15ad1b7bce2344f406fd52bd6efd8f995ce02e7392a1cec52f"
+    };
+
+    private static readonly HttpClient SharedHttp = new() { Timeout = Timeout.InfiniteTimeSpan };
 
     private readonly string _modelsDirectory;
     private readonly HttpClient _http;
@@ -51,10 +92,16 @@ public sealed class AsrInstallationService
         _http = httpClient ?? SharedHttp;
     }
 
+    // Downloads are resumable and share deterministic paths across processes.
+    private static FileStream LockInstallation(string worker) =>
+        new(Path.Combine(worker, ".aimw-install.lock"), FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.None, 1, FileOptions.DeleteOnClose);
+
     public async Task InstallAsync(IProgress<AsrInstallationProgress>? progress = null, CancellationToken cancellationToken = default,
-                                   string? modelId = null)
+                                   string? modelId = null, bool installVad = true)
     {
         Directory.CreateDirectory(WorkerDirectory);
+        using var installation = LockInstallation(WorkerDirectory);
 
         // Keep an outdated runtime in sync with the models the installer writes;
         // older builds cannot open the newer backends.
@@ -69,17 +116,22 @@ public sealed class AsrInstallationService
         Directory.CreateDirectory(_modelsDirectory);
         var model = AsrModelCatalog.Resolve(modelId);
         var modelRangeEnd = model.UsesQwen3Aligner ? 0.55 : 0.60;
-        await DownloadModelAsync("asr", model.DownloadUrl, model.FileName, 0.30, modelRangeEnd, progress, cancellationToken,
-            CrispAsrModelFormat.IsSupportedAsrModel).ConfigureAwait(false);
+        await DownloadModelAsync("asr", ModelDownload(model), model.FileName, 0.30, modelRangeEnd, progress, cancellationToken).ConfigureAwait(false);
         var translationRangeStart = modelRangeEnd;
         if (model.UsesQwen3Aligner)
         {
-            await DownloadModelAsync("aligner", AlignerModelUrl, AsrRuntimePaths.AlignerModelFileName, modelRangeEnd, 0.70, progress, cancellationToken).ConfigureAwait(false);
+            await DownloadModelAsync("aligner", Aligner, AsrRuntimePaths.AlignerModelFileName, modelRangeEnd, 0.70, progress, cancellationToken).ConfigureAwait(false);
             translationRangeStart = 0.70;
+        }
+        if (installVad)
+        {
+            await DownloadModelAsync("vad", Silero, SileroFileName, translationRangeStart,
+                translationRangeStart + 0.01, progress, cancellationToken).ConfigureAwait(false);
+            translationRangeStart += 0.01;
         }
         // The CrispASR translation engine needs Hy-MT3 on disk; existing
         // components are skipped so reinstall only fetches what is missing.
-        await DownloadModelAsync("translation", TranslationModelUrl, AsrRuntimePaths.TranslationModelFileName,
+        await DownloadModelAsync("translation", Translation, AsrRuntimePaths.TranslationModelFileName,
             translationRangeStart, 1.0, progress, cancellationToken).ConfigureAwait(false);
         progress?.Report(new("complete", _modelsDirectory, 1.0));
     }
@@ -91,6 +143,7 @@ public sealed class AsrInstallationService
     public async Task UpgradeCrispAsrAsync(IProgress<AsrInstallationProgress>? progress = null, CancellationToken cancellationToken = default)
     {
         Directory.CreateDirectory(WorkerDirectory);
+        using var installation = LockInstallation(WorkerDirectory);
         var applied = await EnsureCrispAsrAsync(0.0, 0.95, progress, cancellationToken, force: true).ConfigureAwait(false);
         if (applied) progress?.Report(new("upgrade-complete", CrispAsrVersion, 1.0));
     }
@@ -105,49 +158,30 @@ public sealed class AsrInstallationService
     {
         var runtimeDirectory = Path.Combine(WorkerDirectory, "crispasr");
         var library = Path.Combine(runtimeDirectory, "crispasr.dll");
-        if (!force && IsNonEmptyFile(library))
+        if (!force && IsNonEmptyFile(library) &&
+            (TryReadInstalledCrispAsrVersion(runtimeDirectory) != CrispAsrVersion ||
+             await VerifyExistingAsync(runtimeDirectory, RuntimeHashes, cancellationToken).ConfigureAwait(false)))
         {
             progress?.Report(new("runtime-skipped", "CrispASR", rangeEnd));
             return true;
         }
 
-        var archivePath = Path.Combine(WorkerDirectory, $".crispasr-{Guid.NewGuid():N}.tar.gz");
+        var archivePath = Path.Combine(WorkerDirectory, ".crispasr.tar.gz");
         var extractionDirectory = Path.Combine(WorkerDirectory, $".crispasr-extract-{Guid.NewGuid():N}");
         var stagingDirectory = Path.Combine(WorkerDirectory, CrispAsrStagingFolderName);
         try
         {
-            await DownloadArchiveAsync(force ? "runtime-upgrade" : "runtime", "CrispASR", CrispAsrArchiveUrl, archivePath,
+            await Runtime.FetchAsync(_http, archivePath, force ? "runtime-upgrade" : "runtime", "CrispASR",
                 rangeStart, rangeEnd, progress, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
 
             Directory.CreateDirectory(extractionDirectory);
             await Task.Run(() => ExtractTarGZip(archivePath, extractionDirectory), cancellationToken).ConfigureAwait(false);
-            if (FindFile(extractionDirectory, "crispasr.dll") is null)
-                throw new InvalidOperationException("The downloaded CrispASR archive did not contain crispasr.dll.");
-
-            if (CanReplaceCrispAsrFiles(runtimeDirectory))
-            {
-                try
-                {
-                    await Task.Run(() => InstallCrispAsrFiles(extractionDirectory, runtimeDirectory), cancellationToken).ConfigureAwait(false);
-                    if (!IsNonEmptyFile(library))
-                        throw new InvalidOperationException("The downloaded CrispASR archive did not contain crispasr.dll.");
-
-                    WriteCrispAsrVersionMarker(runtimeDirectory);
-                    TryDeleteDirectory(stagingDirectory);
-                    return true;
-                }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-                {
-                    // A dependency of the runtime is still loaded; stage instead.
-                }
-            }
-
-            // Speech recognition is holding crispasr.dll. Stage the complete
-            // runtime instead of partially overwriting the one in use.
-            TryDeleteDirectory(stagingDirectory);
-            await Task.Run(() => InstallCrispAsrFiles(extractionDirectory, stagingDirectory), cancellationToken).ConfigureAwait(false);
-            WriteCrispAsrVersionMarker(stagingDirectory);
+            var ready = PrepareBinaries(extractionDirectory, "crispasr.dll", RuntimeHashes);
+            File.WriteAllText(Path.Combine(ready, CrispAsrVersionFileName), CrispAsrVersion);
+            cancellationToken.ThrowIfCancellationRequested();
+            ReplaceDirectory(ready, stagingDirectory);
+            if (TryActivateRuntime(stagingDirectory, runtimeDirectory)) return true;
             progress?.Report(new("runtime-pending", CrispAsrVersion, rangeEnd));
             return false;
         }
@@ -163,91 +197,35 @@ public sealed class AsrInstallationService
                                          CancellationToken cancellationToken)
     {
         var existingPath = FindInstalledFfmpegPath(WorkerDirectory) ?? FindFfmpegOnPath();
-        if (existingPath is not null)
+        var ffmpegDirectory = Path.Combine(WorkerDirectory, "ffmpeg");
+        // Leave manual and PATH installations alone. Only repair packages managed by this installer.
+        if (existingPath is not null &&
+            (!File.Exists(Path.Combine(ffmpegDirectory, ".aimw-ffmpeg")) ||
+             await VerifyExistingAsync(ffmpegDirectory, FfmpegHashes, cancellationToken).ConfigureAwait(false)))
         {
             progress?.Report(new("requirements-skipped", "FFmpeg", rangeEnd));
             return;
         }
 
-        var archivePath = Path.Combine(WorkerDirectory, $".ffmpeg-{Guid.NewGuid():N}.zip");
+        var archivePath = Path.Combine(WorkerDirectory, ".ffmpeg.zip");
         var extractionDirectory = Path.Combine(WorkerDirectory, $".ffmpeg-extract-{Guid.NewGuid():N}");
-        var ffmpegDirectory = Path.Combine(WorkerDirectory, "ffmpeg");
         try
         {
-            await DownloadArchiveAsync("requirements", "FFmpeg", FfmpegArchiveUrl, archivePath,
+            await Ffmpeg.FetchAsync(_http, archivePath, "requirements", "FFmpeg",
                 rangeStart, rangeEnd, progress, cancellationToken).ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
 
             Directory.CreateDirectory(extractionDirectory);
-            ZipFile.ExtractToDirectory(archivePath, extractionDirectory, overwriteFiles: true);
-            InstallFfmpegFiles(extractionDirectory, ffmpegDirectory);
-
-            if (!IsNonEmptyFile(Path.Combine(ffmpegDirectory, "ffmpeg.exe")))
-                throw new InvalidOperationException("The downloaded FFmpeg archive did not contain ffmpeg.exe.");
+            ZipFile.ExtractToDirectory(archivePath, extractionDirectory);
+            var ready = PrepareBinaries(extractionDirectory, "ffmpeg.exe", FfmpegHashes);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.WriteAllText(Path.Combine(ready, ".aimw-ffmpeg"), Ffmpeg.Sha256);
+            ReplaceDirectory(ready, ffmpegDirectory);
         }
         finally
         {
             TryDeleteFile(archivePath);
             TryDeleteDirectory(extractionDirectory);
-        }
-    }
-
-    private async Task DownloadArchiveAsync(string stage, string displayName, string url, string destination,
-                                             double rangeStart, double rangeEnd,
-                                             IProgress<AsrInstallationProgress>? progress,
-                                             CancellationToken cancellationToken)
-    {
-        await DownloadFileAsync(stage, displayName, url, destination, rangeStart, rangeEnd, progress, cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task DownloadFileAsync(string stage, string displayName, string url, string destination,
-                                         double rangeStart, double rangeEnd,
-                                         IProgress<AsrInstallationProgress>? progress,
-                                         CancellationToken cancellationToken)
-    {
-        var temporary = destination + ".download";
-        try
-        {
-            progress?.Report(new(stage, displayName, rangeStart));
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            var total = response.Content.Headers.ContentLength ?? 0;
-            await using var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            var buffer = new byte[1024 * 1024];
-            long downloaded = 0;
-            // Reporting every megabyte queues thousands of dispatcher updates and
-            // freezes the settings window, so throttle to a few updates per second.
-            var reportTimer = Stopwatch.StartNew();
-            var reportedProgress = rangeStart;
-            // The write handle must be closed before the rename: FileShare.None
-            // keeps File.Move from renaming the temporary file otherwise.
-            await using (var target = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024,
-                FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                int read;
-                while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
-                {
-                    await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                    downloaded += read;
-                    var fileProgress = total > 0 ? Math.Clamp((double)downloaded / total, 0, 1) : 0;
-                    var overallProgress = rangeStart + (rangeEnd - rangeStart) * fileProgress;
-                    if (overallProgress - reportedProgress < 0.005 || reportTimer.ElapsedMilliseconds < 400) continue;
-                    reportedProgress = overallProgress;
-                    reportTimer.Restart();
-                    progress?.Report(new(stage, displayName, overallProgress, downloaded, total));
-                }
-
-                await target.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            if (downloaded == 0) throw new InvalidOperationException($"The {displayName} download was empty.");
-            File.Move(temporary, destination, overwrite: true);
-            progress?.Report(new(stage, displayName, rangeEnd, downloaded, total));
-        }
-        finally
-        {
-            TryDeleteFile(temporary);
         }
     }
 
@@ -258,38 +236,60 @@ public sealed class AsrInstallationService
         TarFile.ExtractToDirectory(gzip, destinationDirectory, overwriteFiles: true);
     }
 
-    private static void InstallCrispAsrFiles(string extractionDirectory, string runtimeDirectory)
+    private static string PrepareBinaries(string extraction, string entry, Dictionary<string, string> hashes)
     {
-        var library = FindFile(extractionDirectory, "crispasr.dll")
-            ?? throw new InvalidOperationException("The downloaded CrispASR archive did not contain crispasr.dll.");
-        var sourceDirectory = Directory.GetParent(library)?.FullName ?? extractionDirectory;
-        CopyDirectory(sourceDirectory, runtimeDirectory);
-        CopyRuntimeNotices(Directory.GetParent(sourceDirectory)?.FullName ?? sourceDirectory, runtimeDirectory);
+        var binary = Directory.EnumerateFiles(extraction, entry, SearchOption.AllDirectories).Single();
+        var directory = Path.GetDirectoryName(binary)!;
+        CopyRuntimeNotices(Directory.GetParent(directory)!.FullName, directory);
+        VerifyBinaries(directory, hashes);
+        return directory;
     }
 
-    private static void InstallFfmpegFiles(string extractionDirectory, string ffmpegDirectory)
-    {
-        var executable = FindFile(extractionDirectory, "ffmpeg.exe")
-            ?? throw new InvalidOperationException("The downloaded FFmpeg archive did not contain ffmpeg.exe.");
-        var sourceDirectory = Directory.GetParent(executable)?.FullName ?? extractionDirectory;
-        CopyDirectory(sourceDirectory, ffmpegDirectory);
-        CopyRuntimeNotices(Directory.GetParent(sourceDirectory)?.FullName ?? sourceDirectory, ffmpegDirectory);
-    }
-
-    private static string? FindFile(string rootDirectory, string fileName) =>
-        Directory.EnumerateFiles(rootDirectory, "*", SearchOption.AllDirectories)
-            .FirstOrDefault(path => string.Equals(Path.GetFileName(path), fileName, StringComparison.OrdinalIgnoreCase));
-
-    private static void CopyDirectory(string sourceDirectory, string destinationDirectory)
-    {
-        Directory.CreateDirectory(destinationDirectory);
-        foreach (var sourceFile in Directory.EnumerateFiles(sourceDirectory, "*", SearchOption.AllDirectories))
+    private static Task<bool> VerifyExistingAsync(string directory, Dictionary<string, string> hashes, CancellationToken token) =>
+        Task.Run(() =>
         {
-            var relativePath = Path.GetRelativePath(sourceDirectory, sourceFile);
-            var destinationFile = Path.Combine(destinationDirectory, relativePath);
-            Directory.CreateDirectory(Path.GetDirectoryName(destinationFile)!);
-            File.Copy(sourceFile, destinationFile, overwrite: true);
+            try { VerifyBinaries(directory, hashes); return true; }
+            catch (Exception e) when (e is InvalidDataException or FileNotFoundException) { return false; }
+        }, token);
+
+    private static void VerifyBinaries(string directory, Dictionary<string, string> hashes)
+    {
+        foreach (var file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
+        {
+            if (Path.GetExtension(file).ToLowerInvariant() is ".dll" or ".exe" &&
+                !hashes.ContainsKey(Path.GetRelativePath(directory, file)))
+                throw new InvalidDataException($"Unexpected executable in {directory}.");
         }
+        foreach (var (name, expected) in hashes)
+        {
+            using var file = File.OpenRead(Path.Combine(directory, name));
+            if (!Convert.ToHexString(SHA256.HashData(file)).Equals(expected, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"SHA-256 verification failed for {name}.");
+        }
+    }
+
+    // Never copy into a live tree. Both moves stay on the same volume.
+    internal static void ReplaceDirectory(string ready, string destination)
+    {
+        var backup = destination + $".old-{Guid.NewGuid():N}";
+        var replacing = Directory.Exists(destination);
+        if (replacing) Directory.Move(destination, backup);
+        try { Directory.Move(ready, destination); }
+        catch
+        {
+            if (replacing) Directory.Move(backup, destination);
+            throw;
+        }
+        if (!replacing) return;
+        // A custom worker folder can contain unrelated user files. Retain that
+        // backup if it includes anything outside the installed distribution.
+        try
+        {
+            if (Directory.EnumerateFileSystemEntries(backup).All(path =>
+                File.Exists(path) && File.Exists(Path.Combine(destination, Path.GetFileName(path)))))
+                TryDeleteDirectory(backup);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
     }
 
     private static void CopyRuntimeNotices(string packageDirectory, string destinationDirectory)
@@ -306,58 +306,16 @@ public sealed class AsrInstallationService
         }
     }
 
-    private async Task DownloadModelAsync(string stage, string url, string fileName, double rangeStart, double rangeEnd,
-                                          IProgress<AsrInstallationProgress>? progress, CancellationToken cancellationToken,
-                                          Func<string, bool>? existingFileValidator = null)
+    private async Task DownloadModelAsync(string stage, VerifiedDownload model, string fileName,
+        double start, double end, IProgress<AsrInstallationProgress>? progress, CancellationToken token)
     {
         var destination = Path.Combine(_modelsDirectory, fileName);
-        if (IsNonEmptyFile(destination) &&
-            (existingFileValidator is null || existingFileValidator(destination)))
+        if (await model.MatchesAsync(destination, token).ConfigureAwait(false))
         {
-            progress?.Report(new($"{stage}-skipped", fileName, rangeEnd));
+            progress?.Report(new($"{stage}-skipped", fileName, end));
             return;
         }
-
-        var temporary = destination + ".download";
-        try
-        {
-            progress?.Report(new(stage, fileName, rangeStart));
-            using var request = new HttpRequestMessage(HttpMethod.Get, url);
-            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
-            response.EnsureSuccessStatusCode();
-            var total = response.Content.Headers.ContentLength ?? 0;
-            await using var source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-            var buffer = new byte[1024 * 1024];
-            long downloaded = 0;
-            var reportTimer = Stopwatch.StartNew();
-            var reportedProgress = rangeStart;
-            await using (var target = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None, 1024 * 1024,
-                FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                int read;
-                while ((read = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
-                {
-                    await target.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                    downloaded += read;
-                    var fileProgress = total > 0 ? Math.Clamp((double)downloaded / total, 0, 1) : 0;
-                    var overallProgress = rangeStart + (rangeEnd - rangeStart) * fileProgress;
-                    if (overallProgress - reportedProgress < 0.005 || reportTimer.ElapsedMilliseconds < 400) continue;
-                    reportedProgress = overallProgress;
-                    reportTimer.Restart();
-                    progress?.Report(new(stage, fileName, overallProgress, downloaded, total));
-                }
-
-                await target.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            if (downloaded == 0) throw new InvalidOperationException($"The model download for {fileName} was empty.");
-            File.Move(temporary, destination, overwrite: true);
-            progress?.Report(new(stage, fileName, rangeEnd, downloaded, total));
-        }
-        finally
-        {
-            TryDeleteFile(temporary);
-        }
+        await model.FetchAsync(_http, destination, stage, fileName, start, end, progress, token).ConfigureAwait(false);
     }
 
     private static bool IsNonEmptyFile(string path) => File.Exists(path) && new FileInfo(path).Length > 0;
@@ -398,12 +356,6 @@ public sealed class AsrInstallationService
         try { if (Directory.Exists(path)) Directory.Delete(path, recursive: true); } catch { }
     }
 
-    private static void WriteCrispAsrVersionMarker(string runtimeDirectory)
-    {
-        try { File.WriteAllText(Path.Combine(runtimeDirectory, CrispAsrVersionFileName), CrispAsrVersion); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-    }
-
     /// <summary>True when the given runtime folder contains crispasr.dll.</summary>
     public static bool IsCrispAsrInstalled(string runtimeDirectory) =>
         IsNonEmptyFile(Path.Combine(runtimeDirectory, "crispasr.dll"));
@@ -413,7 +365,7 @@ public sealed class AsrInstallationService
         IsNonEmptyFile(Path.Combine(workerDirectory, CrispAsrStagingFolderName, "crispasr.dll"));
 
     /// <summary>
-    /// Copies a runtime staged by an upgrade that could not replace the loaded
+    /// Verifies and activates a runtime staged by an upgrade that could not replace the loaded
     /// crispasr.dll. The application calls this at startup before loading it.
     /// </summary>
     public static bool TryApplyPendingCrispAsr(string workerDirectory)
@@ -422,15 +374,33 @@ public sealed class AsrInstallationService
 
         var stagingDirectory = Path.Combine(workerDirectory, CrispAsrStagingFolderName);
         var runtimeDirectory = Path.Combine(workerDirectory, "crispasr");
+        try
+        {
+            using var installation = LockInstallation(workerDirectory);
+            try { VerifyBinaries(stagingDirectory, RuntimeHashes); }
+            catch (Exception e) when (e is InvalidDataException or FileNotFoundException)
+            {
+                // Invalid staging must not hide the upgrade button indefinitely.
+                Directory.Move(stagingDirectory, stagingDirectory + $".invalid-{Guid.NewGuid():N}");
+                return false;
+            }
+            return TryActivateRuntime(stagingDirectory, runtimeDirectory);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryActivateRuntime(string stagingDirectory, string runtimeDirectory)
+    {
         if (!CanReplaceCrispAsrFiles(runtimeDirectory)) return false;
         try
         {
-            InstallCrispAsrFiles(stagingDirectory, runtimeDirectory);
-            WriteCrispAsrVersionMarker(runtimeDirectory);
-            TryDeleteDirectory(stagingDirectory);
+            ReplaceDirectory(stagingDirectory, runtimeDirectory);
             return true;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+        catch (Exception exception) when ((exception is IOException or UnauthorizedAccessException) && IsCrispAsrInstalled(runtimeDirectory))
         {
             return false;
         }
