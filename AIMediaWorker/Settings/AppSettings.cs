@@ -21,6 +21,14 @@ public enum VoiceInputMode { LocalAsr, GeminiLive }
 
 public sealed class AppSettings
 {
+    public void CopyMainWindowStateFrom(AppSettings current)
+    {
+        Window = current.Window;
+        Playback.ShowSubtitles = current.Playback.ShowSubtitles;
+        Asr.GenerateSubtitles = current.Asr.GenerateSubtitles;
+        Llm.TranslateSubtitles = current.Llm.TranslateSubtitles;
+    }
+
     public const int CurrentSchemaVersion = 10;
     public int SchemaVersion { get; set; } = CurrentSchemaVersion;
     public PlaybackSettings Playback { get; set; } = new();

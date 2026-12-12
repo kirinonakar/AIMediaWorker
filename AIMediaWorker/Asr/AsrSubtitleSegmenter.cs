@@ -54,6 +54,13 @@ public static class AsrSubtitleSegmenter
             if (index + 1 < segments.Count && IsJapanesePrefixFragment(segment, segments[index + 1], options))
                 segment = JoinPrefixSegments(segment, segments[++index], options);
 
+            if (result.Count > 0 && TryRepairJapaneseClause(result[^1], segment, options, out var left, out var right))
+            {
+                result[^1] = left;
+                if (right is not null) result.Add(right);
+                continue;
+            }
+
             if (result.Count == 0 ||
                 (!IsDanglingSegmentText(segment.Text) && !IsJapaneseContinuationFragment(result[^1], segment, options)))
             {
@@ -65,6 +72,72 @@ public static class AsrSubtitleSegmenter
         }
 
         return result;
+    }
+
+    // Native chunks and hard duration limits can strand して、 at the
+    // beginning of a longer cue. Prefer the comma, then the start of the noun.
+    private static bool TryRepairJapaneseClause(AsrSegment previous, AsrSegment next, NormalizedOptions options,
+        out AsrSegment left, out AsrSegment? right)
+    {
+        left = previous;
+        right = next;
+        var comma = next.Text.AsSpan().IndexOfAny(SubtitlePunctuation.CommaCharacters);
+        if (comma < 1 || !SubtitlePunctuation.IsJapaneseClauseEnding(next.Text.AsSpan(0, comma)) ||
+            previous.Text.Length == 0 || previous.Text[^1] is < '\u3400' or > '\u9fff' ||
+            next.StartMicroseconds < previous.StartMicroseconds ||
+            next.StartMicroseconds - previous.EndMicroseconds > Math.Max(options.MinimumCueMicroseconds, options.SilenceSplitMicroseconds))
+            return false;
+
+        var (ending, rest) = SplitClause(next, comma + 1);
+        if (CountCharacters(previous.Text) + CountCharacters(ending.Text) <= options.MaximumCharacters &&
+            Math.Max(previous.EndMicroseconds, ending.EndMicroseconds) - previous.StartMicroseconds <= SentenceCompletionMicroseconds(options))
+        {
+            left = JoinSegments(previous, ending);
+            right = rest;
+            return true;
+        }
+
+        var start = previous.Text.Length;
+        while (start > 0 && previous.Text[start - 1] is >= '\u3400' and <= '\u9fff') start--;
+        if (start == 0 || previous.Text.Length - start + CountCharacters(next.Text) > options.MaximumCharacters) return false;
+        var (body, noun) = SplitClause(previous, start);
+        if (noun is null || next.EndMicroseconds - noun.StartMicroseconds > options.MaximumCueMicroseconds ||
+            body.EndMicroseconds - body.StartMicroseconds < options.MinimumCueMicroseconds) return false;
+        left = body;
+        right = JoinSegments(noun, next);
+        return true;
+    }
+
+    private static (AsrSegment, AsrSegment?) SplitClause(AsrSegment cue, int offset)
+    {
+        if (offset == cue.Text.Length) return (cue, null);
+        var duration = cue.EndMicroseconds - cue.StartMicroseconds;
+        var boundary = cue.StartMicroseconds + duration * offset / cue.Text.Length;
+        var left = cue with { Text = cue.Text[..offset], EndMicroseconds = boundary, Words = null };
+        var right = cue with { Text = cue.Text[offset..], StartMicroseconds = boundary, Words = null };
+        if (cue.Words is not { Count: > 0 } words || TryAttachSourceText(cue.Text, words) is not { } parts)
+            return (left, right);
+
+        var position = 0;
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var end = position + parts[i].Length;
+            if (end == offset && i + 1 < words.Count)
+                return (left with { EndMicroseconds = words[i].EndMicroseconds, Words = words.Take(i + 1).ToArray() },
+                    right with { StartMicroseconds = words[i + 1].StartMicroseconds, Words = words.Skip(i + 1).ToArray() });
+            if (end > offset)
+            {
+                var word = words[i];
+                var cut = offset - position;
+                boundary = word.StartMicroseconds + (word.EndMicroseconds - word.StartMicroseconds) * cut / parts[i].Length;
+                var first = word with { Text = parts[i][..cut], EndMicroseconds = boundary };
+                var last = word with { Text = parts[i][cut..], StartMicroseconds = boundary };
+                return (left with { EndMicroseconds = boundary, Words = words.Take(i).Append(first).ToArray() },
+                    right with { StartMicroseconds = boundary, Words = words.Skip(i + 1).Prepend(last).ToArray() });
+            }
+            position = end;
+        }
+        return (left, right);
     }
 
     internal static bool HasUnfinishedJapaneseText(string text) =>
@@ -375,7 +448,8 @@ public static class AsrSubtitleSegmenter
         var duration = Math.Max(1L, endMicroseconds - startMicroseconds);
         // Without alignment, splitting a sentence just over the time limit is
         // arbitrary. Use the same bounded completion allowance as kana repair.
-        if (LiveCaptionDisplaySegmenter.IsJapaneseText(null, text) && IsSentenceBoundary(text) &&
+        if (LiveCaptionDisplaySegmenter.IsJapaneseText(null, text) &&
+            (IsSentenceBoundary(text) || SubtitlePunctuation.IsComma(text[^1])) &&
             CountCharacters(text) <= options.MaximumCharacters && duration <= SentenceCompletionMicroseconds(options))
             return new[] { CreateTextSegment(source, text, startMicroseconds, endMicroseconds) };
 
@@ -397,6 +471,17 @@ public static class AsrSubtitleSegmenter
             var targetLength = Math.Max(1, (int)Math.Ceiling((double)remaining / partsLeft));
             var desiredEnd = Math.Min(text.Length, cursor + targetLength);
             var breakAt = FindNaturalBreak(text, cursor, desiredEnd);
+            // A balanced split may fall before the first Japanese comma.
+            // Prefer that clause boundary when both parts still fit.
+            if (partsLeft == 2 && breakAt == desiredEnd && desiredEnd < text.Length)
+            {
+                var comma = text.IndexOf('、', desiredEnd);
+                if (comma >= 0 && comma + 1 < text.Length &&
+                    comma + 1 - cursor <= options.MaximumCharacters &&
+                    duration * (comma + 1 - cursor) / text.Length <= SentenceCompletionMicroseconds(options) &&
+                    duration * (text.Length - comma - 1) / text.Length >= options.MinimumCueMicroseconds)
+                    breakAt = comma + 1;
+            }
             if (breakAt <= cursor) breakAt = desiredEnd;
             parts.Add((text[cursor..breakAt].Trim(), cursor, breakAt));
             cursor = breakAt;

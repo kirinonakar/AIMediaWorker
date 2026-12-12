@@ -156,6 +156,7 @@
                 </Grid>
                 <TextBlock x:Name="AsrRuntimeVersionText" TextWrapping="Wrap" Opacity="0.78" />
                 <TextBlock x:Name="AsrModelStateText" TextWrapping="Wrap" Opacity="0.78" />
+                <TextBlock x:Name="SileroStateText" TextWrapping="Wrap" Opacity="0.78" />
                 <TextBlock x:Name="AsrTranslationModelStateText" TextWrapping="Wrap" Opacity="0.78" />
                 <ProgressBar x:Name="AsrInstallProgressBar" Minimum="0" Maximum="100" Visibility="Collapsed" />
             </StackPanel></Border>

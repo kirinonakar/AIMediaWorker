@@ -6,6 +6,7 @@ namespace AIMediaWorker.Settings;
 
 public sealed class SettingsService
 {
+    private static readonly SemaphoreSlim SaveGate = new(1, 1);
     private readonly string _path;
     private readonly JsonSerializerOptions _jsonOptions = new()
     {
@@ -27,7 +28,7 @@ public sealed class SettingsService
         if (!File.Exists(_path)) return AppLanguage.Default;
         try
         {
-            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             return JsonSerializer.Deserialize<AppSettings>(stream, _jsonOptions)?.General?.Language ?? AppLanguage.Default;
         }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
@@ -41,7 +42,7 @@ public sealed class SettingsService
         if (!File.Exists(_path)) return GeneralSettings.DefaultTheme;
         try
         {
-            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             return JsonSerializer.Deserialize<AppSettings>(stream, _jsonOptions)?.General?.Theme ?? GeneralSettings.DefaultTheme;
         }
         catch (Exception exception) when (exception is JsonException or IOException or UnauthorizedAccessException)
@@ -55,7 +56,7 @@ public sealed class SettingsService
         if (!File.Exists(_path)) return new AppSettings();
         try
         {
-            await using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read, 16 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using var stream = new FileStream(_path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 16 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
             return Normalize(await JsonSerializer.DeserializeAsync<AppSettings>(stream, _jsonOptions, cancellationToken).ConfigureAwait(false));
         }
         catch (OperationCanceledException) { throw; }
@@ -66,18 +67,42 @@ public sealed class SettingsService
         }
     }
 
-    public async Task SaveAsync(AppSettings settings, CancellationToken cancellationToken = default)
+    public Task SaveAsync(AppSettings settings, CancellationToken cancellationToken = default) =>
+        SaveCoreAsync(settings, false, cancellationToken);
+
+    // Secondary windows edit a snapshot that may predate main-window toggles.
+    public Task SaveOptionsAsync(AppSettings settings, CancellationToken cancellationToken = default) =>
+        SaveCoreAsync(settings, true, cancellationToken);
+
+    private async Task SaveCoreAsync(AppSettings settings, bool preserveMainWindow, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(settings);
-        var directory = Path.GetDirectoryName(_path)!;
-        Directory.CreateDirectory(directory);
-        var temporaryPath = _path + ".tmp";
-        await using (var stream = new FileStream(temporaryPath, FileMode.Create, FileAccess.Write, FileShare.None, 16 * 1024, FileOptions.Asynchronous | FileOptions.WriteThrough))
+        // Capture on the caller's thread before queued writes can observe later edits.
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(settings, _jsonOptions);
+        await SaveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            await JsonSerializer.SerializeAsync(stream, settings, _jsonOptions, cancellationToken).ConfigureAwait(false);
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+            if (preserveMainWindow && File.Exists(_path))
+            {
+                var snapshot = JsonSerializer.Deserialize<AppSettings>(bytes, _jsonOptions)!;
+                snapshot.CopyMainWindowStateFrom(await LoadAsync(cancellationToken).ConfigureAwait(false));
+                bytes = JsonSerializer.SerializeToUtf8Bytes(snapshot, _jsonOptions);
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+            var temporaryPath = $"{_path}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                await using (var stream = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 16 * 1024, FileOptions.Asynchronous | FileOptions.WriteThrough))
+                {
+                    await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                    await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                }
+                File.Move(temporaryPath, _path, true);
+            }
+            finally { File.Delete(temporaryPath); }
         }
-        File.Move(temporaryPath, _path, true);
+        finally { SaveGate.Release(); }
     }
 
     private void TryPreserveCorruptFile()

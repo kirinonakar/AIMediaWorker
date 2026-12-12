@@ -6,6 +6,62 @@ public sealed class AsrSegmentationTests
 {
     private static readonly AsrSegmentationOptions DefaultOptions = new(1, 6, 2, 24, 0.6, 20);
 
+    [Fact]
+    public void LiveJapaneseClauseKeepsEndingEvenAtNativeBoundary()
+    {
+        const string first = "組織の顧客だったことが判明";
+        const string second = "して、急遽持ち上がった案件だからね。";
+        var result = LiveCaptionDisplaySegmenter.Split(first + second, "ja",
+            [new() { Text = first }, new() { Text = second }]);
+        Assert.Equal([first + "して、", "急遽持ち上がった案件だからね。"], result);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void JapaneseClauseBreakFollowsComma(bool aligned, bool streaming)
+    {
+        const string prefix = "そもそも昨日の現場であんた達が回収したやつがヤバい組織の顧客だったことが判明";
+        const string body = "急遽持ち上がった案件だからね。";
+        var first = new AsrSegment { Text = prefix, EndMicroseconds = 6_000_000 };
+        var second = new AsrSegment
+        {
+            Text = "して、" + body, StartMicroseconds = 6_000_000, EndMicroseconds = 8_500_000,
+            Words = aligned ? [
+                new() { Text = "して", StartMicroseconds = 6_000_000, EndMicroseconds = 6_300_000 },
+                new() { Text = body, StartMicroseconds = 6_400_000, EndMicroseconds = 8_500_000 }
+            ] : null
+        };
+        var stream = new AsrSubtitleStreamSegmenter(DefaultOptions);
+        if (streaming) Assert.Empty(stream.Append([first]));
+        var result = streaming ? stream.Append([second]) : AsrSubtitleSegmenter.Segment([first, second], DefaultOptions);
+        Assert.Equal([prefix + "して、", body], result.Select(cue => cue.Text));
+        Assert.True(result[0].EndMicroseconds <= result[1].StartMicroseconds);
+        if (aligned)
+        {
+            Assert.Equal(6_300_000, result[0].EndMicroseconds);
+            Assert.Equal(6_400_000, result[1].StartMicroseconds);
+        }
+        var whole = AsrSubtitleSegmenter.Segment(
+            [new() { Text = prefix + second.Text, EndMicroseconds = second.EndMicroseconds }], DefaultOptions);
+        Assert.Equal(result.Select(cue => cue.Text), whole.Select(cue => cue.Text));
+        var repeated = AsrSubtitleSegmenter.Segment(result, DefaultOptions);
+        Assert.Equal(result.Select(cue => cue.Text), repeated.Select(cue => cue.Text));
+    }
+
+    [Theory]
+    [InlineData(0, "この事実が", "判明して、終了。")]
+    [InlineData(2000000, "この事実が判明", "して、終了。")]
+    public void JapaneseClauseRespectsLengthAndPause(long gap, string left, string right)
+    {
+        var result = AsrSubtitleSegmenter.Segment([
+            new() { Text = "この事実が判明", EndMicroseconds = 3_000_000 },
+            new() { Text = "して、終了。", StartMicroseconds = 3_000_000 + gap, EndMicroseconds = 5_000_000 + gap }
+        ], DefaultOptions with { MaximumLines = 1, TargetCharactersPerLine = 8 });
+        Assert.Equal([left, right], result.Select(cue => cue.Text));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

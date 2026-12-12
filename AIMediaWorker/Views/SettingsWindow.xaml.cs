@@ -453,7 +453,7 @@ public sealed partial class SettingsWindow : Window
             _settings.Asr.ModelId = model.Id;
             _settings.Asr.ModelPath = model.FileName;
             _settings.Asr.AlignerPath = AsrSettings.DefaultAlignerId;
-            await _service.SaveAsync(_settings);
+            await _service.SaveOptionsAsync(_settings);
             AsrInstallProgressBar.IsIndeterminate = false;
             AsrInstallProgressBar.Value = 100;
             AsrInstallStatusText.Text = L("AsrInstallCompleteMessage");
@@ -503,7 +503,7 @@ public sealed partial class SettingsWindow : Window
             _settings.Asr.CrispAsrRuntimeDirectory = AsrRuntimePaths.CrispAsrRuntimeDirectory;
             CrispAsrRuntimeBox.Text = AsrRuntimePaths.CrispAsrRuntimeDirectory;
             AsrModelFolderBox.Text = AsrRuntimePaths.WorkerDirectory;
-            await _service.SaveAsync(_settings);
+            await _service.SaveOptionsAsync(_settings);
             // The runtime cannot be replaced while speech recognition holds the
             // DLL, so report a staged update instead of a failure.
             var pending = AsrInstallationService.HasPendingCrispAsr(workerDirectory);
@@ -545,8 +545,13 @@ public sealed partial class SettingsWindow : Window
 
     private void OnAsrModelChanged(object sender, SelectionChangedEventArgs e) => RefreshAsrRuntimeState();
 
-    private void RefreshAsrRuntimeState()
+    private int _runtimeStateVersion;
+
+    private async void RefreshAsrRuntimeState()
     {
+        if (SileroStateText is null) return;
+        var version = ++_runtimeStateVersion;
+        SileroStateText.Text = string.Empty;
         try
         {
             var workerDirectory = AsrRuntimePaths.ResolveWorkerDirectory(AsrWorkerFolderBox.Text);
@@ -575,11 +580,17 @@ public sealed partial class SettingsWindow : Window
             AsrTranslationModelStateText.Text = File.Exists(translationModelPath) && new FileInfo(translationModelPath).Length == AsrInstallationService.Translation.Size
                 ? F("AsrTranslationModelInstalledText", AsrRuntimePaths.TranslationModelDisplayName)
                 : F("AsrTranslationModelNotInstalledText", AsrRuntimePaths.TranslationModelDisplayName);
+
+            var vadPath = Path.Combine(workerDirectory, "models", AsrInstallationService.SileroFileName);
+            var installed = await AsrInstallationService.Silero.MatchesAsync(vadPath, CancellationToken.None);
+            if (version == _runtimeStateVersion)
+                SileroStateText.Text = installed ? F("AsrModelInstalledText", "Silero VAD") : L("SileroMissingText");
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException
             or System.Security.SecurityException or IOException or UnauthorizedAccessException)
         {
-            // A half-written or unreadable worker folder must not take the dialog down.
+            if (version == _runtimeStateVersion)
+                SileroStateText.Text = L("SileroMissingText");
         }
     }
 
@@ -650,7 +661,7 @@ public sealed partial class SettingsWindow : Window
             var list = new ListView { ItemsSource = models, DisplayMemberPath = "Id", SelectionMode = ListViewSelectionMode.Single, MinWidth = 420, MinHeight = 320 };
             var dialog = new ContentDialog { XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, Title = F("ProviderModelsTitle", provider.DisplayName), Content = list, PrimaryButtonText = L("UseSelectedButton"), CloseButtonText = L("CloseButton") };
             if (await dialog.ShowAsync() == ContentDialogResult.Primary && list.SelectedItem is LlmModel selected) ModelBox.Text = selected.Id;
-            await _service.SaveAsync(_settings);
+            await _service.SaveOptionsAsync(_settings);
             LocalizationService.Apply(_settings.General.Language);
         }
         catch (Exception exception)
@@ -681,7 +692,7 @@ public sealed partial class SettingsWindow : Window
             _settings.Llm.HyMtSubtitleContext = HyMtContextCheck.IsChecked == true;
             _settings.Llm.Provider = ProviderCombo.SelectedItem?.ToString() ?? "Unsloth Desktop"; _settings.Llm.Model = EmptyToNull(ModelBox.Text); _settings.Llm.ThinkingLevel = (ThinkingLevel)(ThinkingCombo.SelectedItem ?? ThinkingLevel.Default); _settings.Llm.TranslationLanguage = TranslationLanguageBox.Text.Trim(); _settings.Llm.MediaEngine = EngineFromIndex(MediaEngineCombo.SelectedIndex); _settings.Llm.CaptionEngine = EngineFromIndex(CaptionEngineCombo.SelectedIndex); _settings.Llm.VoiceInput = VoiceInputEngineCombo.SelectedIndex == 1 ? VoiceInputMode.GeminiLive : VoiceInputMode.LocalAsr; _settings.Llm.GeminiLiveModel = string.IsNullOrWhiteSpace(GeminiLiveModelBox.Text) ? LlmSettings.DefaultGeminiLiveModel : GeminiLiveModelBox.Text.Trim();
             if (!string.IsNullOrEmpty(ApiKeyBox.Password)) _credentials.Save(CredentialIdentifier.ForLlm(_settings.Llm.Provider), _settings.Llm.Provider, ApiKeyBox.Password);
-            await _service.SaveAsync(_settings);
+            await _service.SaveOptionsAsync(_settings);
             SettingsSaved?.Invoke(this, _settings);
             if (_settings.General.Language != previousLanguage)
             {
@@ -757,9 +768,9 @@ public sealed partial class SettingsWindow : Window
             var workerDirectory = AsrRuntimePaths.ResolveWorkerDirectory(AsrWorkerFolderBox.Text);
             CrispAsrRuntimeBox.Text = Path.Combine(workerDirectory, "crispasr");
             AsrModelFolderBox.Text = workerDirectory;
-            RefreshAsrRuntimeState();
         }
         catch (Exception exception) when (exception is ArgumentException or NotSupportedException or System.Security.SecurityException or IOException) { }
+        RefreshAsrRuntimeState();
     }
 
     private static string ResolveAsrWorkerDirectory(string text)

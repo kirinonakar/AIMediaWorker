@@ -65,6 +65,8 @@ public static class LiveCaptionDisplaySegmenter
             .Order())
         {
             var localBoundary = boundary - unitAbsoluteStart;
+            if (SubtitlePunctuation.IsComma(unit[^1]) &&
+                SubtitlePunctuation.IsJapaneseClauseEnding(unit.AsSpan(localBoundary..^1).TrimStart())) continue;
             AddBoundedJapaneseChunks(output, unit[localStart..localBoundary]);
             localStart = localBoundary;
         }
@@ -93,6 +95,9 @@ public static class LiveCaptionDisplaySegmenter
         {
             if (index < text.Length && SubtitlePunctuation.IsClauseTerminator(text[index - 1])) return index;
         }
+        while (maximum > minimum && SubtitlePunctuation.IsComma(text[^1]) &&
+            (SubtitlePunctuation.IsJapaneseClauseEnding(text.AsSpan(maximum..^1)) ||
+             text.AsSpan(maximum..^1) is "て" or "た" or "")) maximum--;
         return maximum;
     }
 

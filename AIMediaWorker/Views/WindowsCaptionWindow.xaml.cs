@@ -1029,7 +1029,7 @@ public sealed partial class WindowsCaptionWindow : Window
     private async Task SaveCaptionPreferencesAsync()
     {
         await _settingsSaveGate.WaitAsync();
-        try { await SettingsService.CreateDefault().SaveAsync(_settings); }
+        try { await SettingsService.CreateDefault().SaveOptionsAsync(_settings); }
         catch (Exception exception) { await AppLog.WriteAsync("warning", "captions", "CAPTION_SETTINGS_SAVE_ERROR", exception.Message, exception); }
         finally { _settingsSaveGate.Release(); }
     }

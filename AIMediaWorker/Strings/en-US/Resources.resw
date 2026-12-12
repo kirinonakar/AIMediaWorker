@@ -160,6 +160,7 @@
   <data name="AsrRuntimeVersionCurrentText"><value>CrispASR {0} is up to date.</value></data>
   <data name="AsrRuntimeVersionOutdatedText"><value>CrispASR {0} is installed. Version {1} is available.</value></data>
   <data name="AsrRuntimeVersionUnknownText"><value>The installed CrispASR version could not be determined. Version {0} is available.</value></data>
+  <data name="SileroMissingText"><value>Silero VAD is missing or damaged. Enable Silero VAD and select Install.</value></data>
   <data name="AsrModelInstalledText"><value>{0} is installed.</value></data>
   <data name="AsrModelNotInstalledText"><value>{0} is not installed. Choose Install to download it.</value></data>
   <data name="AsrTranslationModelInstalledText"><value>{0} translation model is installed.</value></data>

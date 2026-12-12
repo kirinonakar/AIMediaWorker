@@ -219,7 +219,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
             _appWindow,
             () => _closeInProgress || _allowClose,
             ApplySettings,
-            _ => Close(),
+            _ => RequestClose(),
             _dialogs);
         if (_appWindow is not null)
         {
@@ -306,7 +306,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
                 _fullscreen.Exit,
                 _fullscreen.Toggle,
                 FocusPlaybackSurface,
-                Close,
+                RequestClose,
                 _subtitleSession.SaveCurrentAsync,
                 _subtitleSession.SaveAsAsync,
                 _playbackController.PlayFromBeginning,
@@ -586,6 +586,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
     {
         var visible = SubtitleVisibilityMenuItem.IsChecked;
         _settings.Playback.ShowSubtitles = visible;
+        SaveMainWindowState();
         ApplySubtitleVisibilityPreference();
         ShowSubtitleVisibilityOverlay();
     }
@@ -749,7 +750,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
 
     private void OnPreviousSubtitleClick(object sender, RoutedEventArgs e) => SelectRelativeCue(-1);
     private void OnNextSubtitleClick(object sender, RoutedEventArgs e) => SelectRelativeCue(1);
-    private void OnExitClick(object sender, RoutedEventArgs e) => Close();
+    private void OnExitClick(object sender, RoutedEventArgs e) => RequestClose();
 
     private void OnFullscreenClick(object sender, RoutedEventArgs e) => _shortcuts.ToggleFullscreen();
     private void OnVideoDoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -784,8 +785,17 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
 
     private void ApplyPanelVisibility()
     {
-        if (_fullscreen.IsFullscreen) return;
-        _panels.Apply(_initialized);
+        var layout = _settings.Window;
+        if (_initialized && (layout.IsRightPanelVisible != _panels.IsRightVisible ||
+            layout.IsBottomPanelVisible != _panels.IsBottomVisible ||
+            layout.IsStatusPanelVisible != _panels.IsStatusVisible))
+        {
+            layout.IsRightPanelVisible = _panels.IsRightVisible;
+            layout.IsBottomPanelVisible = _panels.IsBottomVisible;
+            layout.IsStatusPanelVisible = _panels.IsStatusVisible;
+            SaveMainWindowState();
+        }
+        if (!_fullscreen.IsFullscreen) _panels.Apply(_initialized);
     }
 
     private void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
@@ -821,7 +831,10 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         => await _auxiliaryWindows.ShowBatchSubtitlesAsync(_settings);
 
     private void OnGenerateSubtitleClick(object sender, RoutedEventArgs e)
-        => _aiWorkflow.RequestSubtitleGeneration(GenerateSubtitlesMenuItem.IsChecked);
+    {
+        _aiWorkflow.RequestSubtitleGeneration(GenerateSubtitlesMenuItem.IsChecked);
+        SaveMainWindowState();
+    }
 
     private void StartCheckedAiPipeline(long? requestedStartMicroseconds = null, bool waitForMediaReady = false, bool continueExistingResults = false)
         => _aiWorkflow.StartPipeline(requestedStartMicroseconds, waitForMediaReady, continueExistingResults);
@@ -833,7 +846,10 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         => _aiWorkflow.ScheduleRestartAfterSeek(requestedPosition);
 
     private void OnTranslateClick(object sender, RoutedEventArgs e)
-        => _aiWorkflow.RequestTranslation(TranslateMenuItem.IsChecked);
+    {
+        _aiWorkflow.RequestTranslation(TranslateMenuItem.IsChecked);
+        SaveMainWindowState();
+    }
 
     private async void OnSummarizeClick(object sender, RoutedEventArgs e)
         => await _aiWorkflow.SummarizeAsync();
@@ -856,6 +872,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
 
     private void ApplySettings(AppSettings settings)
     {
+        settings.CopyMainWindowStateFrom(_settings);
         _settings = settings;
         AsrRuntimePaths.SetWorkerDirectory(settings.Asr.WorkerDirectory);
         _mediaNavigation.ApplySettings();
@@ -1006,7 +1023,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         };
     }
 
-    private async void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         if (!_fullscreen.IsFullscreen && sender.Presenter is OverlappedPresenter presenter && presenter.State != OverlappedPresenterState.Minimized)
             WindowChromeController.CaptureWindowPlacement(sender, presenter, _settings.Window);
@@ -1016,6 +1033,11 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         // child processes and native playback have finished shutting down. Keep the window
         // alive until all owned resources have been released, then issue the final Close.
         args.Cancel = true;
+        RequestClose();
+    }
+
+    private async void RequestClose()
+    {
         if (_closeInProgress) return;
         _closeInProgress = true;
         try
@@ -1052,6 +1074,12 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
     private static string L(string key) => LocalizationService.Get(key);
     private static string F(string key, params object[] arguments) => string.Format(System.Globalization.CultureInfo.CurrentCulture, L(key), arguments);
     private long CurrentPlaybackPositionMicroseconds => Math.Max(0, _playback.Position.Ticks / 10);
+    private async void SaveMainWindowState()
+    {
+        try { await SettingsService.CreateDefault().SaveAsync(_settings); }
+        catch (Exception exception) { await AppLog.WriteAsync("error", "settings", "SETTINGS_SAVE_ERROR", exception.Message, exception); }
+    }
+
     private async Task ShutdownAsync()
     {
         _audioPresentation.Dispose();

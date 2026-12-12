@@ -160,6 +160,7 @@
   <data name="AsrRuntimeVersionCurrentText"><value>CrispASR {0}は最新です。</value></data>
   <data name="AsrRuntimeVersionOutdatedText"><value>CrispASR {0}がインストールされています。バージョン{1}にアップグレードできます。</value></data>
   <data name="AsrRuntimeVersionUnknownText"><value>インストール済みのCrispASRバージョンを確認できません。バージョン{0}にアップグレードできます。</value></data>
+  <data name="SileroMissingText"><value>Silero VAD が未インストールか、ファイルが破損しています。Silero VAD の使用を有効にしてインストールを押してください。</value></data>
   <data name="AsrModelInstalledText"><value>{0}モデルはインストール済みです。</value></data>
   <data name="AsrModelNotInstalledText"><value>{0}モデルがインストールされていません。インストールを押してダウンロードしてください。</value></data>
   <data name="AsrTranslationModelInstalledText"><value>{0}翻訳モデルはインストール済みです。</value></data>
