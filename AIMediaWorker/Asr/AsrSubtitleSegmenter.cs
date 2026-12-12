@@ -381,58 +381,127 @@ public static class AsrSubtitleSegmenter
 
         if (tokens.Count == 0) return SegmentText(source, options);
 
+        var japanese = source.Text.AsSpan().IndexOfAnyInRange('\u3041', '\u30fa') >= 0;
         var result = new List<AsrSegment>();
-        var current = new List<WordToken>();
-        foreach (var token in tokens)
+        var startIndex = 0;
+        var characters = 0;
+        for (var index = 0; index < tokens.Count; index++)
         {
-            if (current.Count > 0 && ShouldBreakBefore(current, token, options))
+            var token = tokens[index];
+            var count = CountCharacters(token.Text);
+            var duration = token.EndMicroseconds - tokens[startIndex].StartMicroseconds;
+            if (index > startIndex)
             {
-                AddCue(result, source, current);
-                current.Clear();
+                var previous = tokens[index - 1];
+                var currentDuration = previous.EndMicroseconds - tokens[startIndex].StartMicroseconds;
+                var atLimit = duration > options.MaximumCueMicroseconds ||
+                              currentDuration >= options.MaximumCueMicroseconds ||
+                              characters + count > options.MaximumCharacters;
+                var canSplit = currentDuration >= options.MinimumCueMicroseconds;
+                var pause = token.StartMicroseconds - previous.EndMicroseconds >= options.SilenceSplitMicroseconds;
+                var tooFast = index > startIndex + 1 && duration > 0 &&
+                              (characters + count) / (duration / 1_000_000d) > options.MaximumCharactersPerSecond;
+                // Individual kana often belong to the previous inflection, even across
+                // noisy alignment gaps. A final particle followed by a pause is stronger.
+                var continuation = IsJapaneseContinuationBoundary(previous.Text, token.Text);
+                var sentencePause = pause && IsFinalParticle(previous.Text[^1]) &&
+                                    !IsLikelyContinuation(token.Text[0]);
+                if (atLimit || canSplit && (sentencePause || !continuation && (pause || tooFast)))
+                {
+                    var split = japanese && atLimit && !pause
+                        ? FindTimedBreak(tokens, startIndex, index, characters, options) : index;
+                    AddCue(result, source, tokens.GetRange(startIndex, split - startIndex));
+                    // Re-evaluate the retained suffix with its own time and character budget.
+                    startIndex = split;
+                    characters = 0;
+                    index = split - 1;
+                    continue;
+                }
             }
 
-            current.Add(token);
-            var duration = token.EndMicroseconds - current[0].StartMicroseconds;
-            if (IsSentenceBoundary(token.Text) || duration >= options.MaximumCueMicroseconds)
+            characters += count;
+            if (IsSentenceBoundary(token.Text))
             {
-                AddCue(result, source, current);
-                current.Clear();
+                AddCue(result, source, tokens.GetRange(startIndex, index - startIndex + 1));
+                startIndex = index + 1;
+                characters = 0;
             }
         }
 
-        if (current.Count > 0) AddCue(result, source, current);
+        if (startIndex < tokens.Count) AddCue(result, source, tokens.GetRange(startIndex, tokens.Count - startIndex));
         return result;
     }
 
-    private static bool ShouldBreakBefore(
-        IReadOnlyList<WordToken> current,
-        WordToken next,
+    private static bool IsFinalParticle(char c) => c is 'ね' or 'よ' or 'わ';
+
+    private static bool IsParticle(char c) => c is 'は' or 'が' or 'を' or 'に' or 'で' or 'と' or 'も' or 'へ' or 'の';
+
+    private static bool IsLikelyContinuation(char c) =>
+        IsParticle(c) || JapaneseNonStarters.Contains(c) || c is 'た' or 'て' or 'だ' or 'な' or 'る';
+
+    private static bool HasShortFinalTail(IReadOnlyList<WordToken> tokens, int limit, int characters,
+        long startTime, NormalizedOptions options)
+    {
+        var kana = 0;
+        for (var i = limit; i < tokens.Count; i++)
+        {
+            var token = tokens[i];
+            characters += CountCharacters(token.Text);
+            if (characters > options.MaximumCharacters ||
+                token.EndMicroseconds - startTime > SentenceCompletionMicroseconds(options)) return false;
+            foreach (var c in token.Text)
+            {
+                if (char.IsPunctuation(c) || char.IsWhiteSpace(c)) continue;
+                if (!IsHiragana(c) || ++kana > 3) return false;
+            }
+            if (IsSentenceBoundary(token.Text)) return true;
+        }
+        return false;
+    }
+
+    private enum BreakRank { None, ScriptChange, Particle, FinalParticle, ShortPause, Comma, Pause }
+
+    private static int FindTimedBreak(IReadOnlyList<WordToken> tokens, int start, int limit, int characters,
         NormalizedOptions options)
     {
-        var previous = current[^1];
-        var candidateText = ComposeText(current.Select(token => token.Text).Append(next.Text));
-        var duration = next.EndMicroseconds - current[0].StartMicroseconds;
-        var currentDuration = previous.EndMicroseconds - current[0].StartMicroseconds;
+        // Leave brief sentence-final kana to the existing bounded completion repair.
+        if (HasShortFinalTail(tokens, limit, characters, tokens[start].StartMicroseconds, options)) return limit;
 
-        if (duration > options.MaximumCueMicroseconds) return true;
-        if (CountCharacters(candidateText) > options.MaximumCharacters) return true;
-
-        // Aligner "words" may be individual kana rather than linguistic words.
-        // A speed threshold or a noisy alignment gap must not split an inflection
-        // while the complete cue still fits the duration and character limits.
-        if (IsJapaneseContinuationBoundary(previous.Text, next.Text)) return false;
-
-        var hasSilenceGap = next.StartMicroseconds - previous.EndMicroseconds >= options.SilenceSplitMicroseconds;
-        if (hasSilenceGap && currentDuration >= options.MinimumCueMicroseconds) return true;
-
-        if (current.Count > 1 && duration > 0)
+        var best = limit;
+        var bestRank = BreakRank.None;
+        for (var i = limit; i > start; i--)
         {
-            var charactersPerSecond = CountCharacters(candidateText) / (duration / 1_000_000d);
-            if (charactersPerSecond > options.MaximumCharactersPerSecond && currentDuration >= options.MinimumCueMicroseconds)
-                return true;
-        }
+            var left = tokens[i - 1];
+            var right = tokens[i];
+            if (left.EndMicroseconds - tokens[start].StartMicroseconds < options.MinimumCueMicroseconds) continue;
+            var last = left.Text[^1];
+            var first = right.Text[0];
+            if (JapaneseNonStarters.Contains(first) || char.IsPunctuation(first) || OpeningPunctuation.Contains(last)) continue;
 
-        return false;
+            // Prefer the latest equally good boundary. Weak script changes are
+            // useful near the limit but should not produce a very short first cue.
+            var gap = right.StartMicroseconds - left.EndMicroseconds;
+            var startsWord = first is >= '\u3400' and <= '\u9fff' || SubtitlePunctuation.IsKatakana(first);
+            var rank = BreakRank.None;
+            if (last is '、' or '，' or '､')
+            {
+                if (i - start <= 5 && SubtitlePunctuation.IsShortJapaneseLead(
+                    ComposeText(tokens.Skip(start).Take(i - start).Select(t => t.Text)))) continue;
+                rank = BreakRank.Comma;
+            }
+            else if (gap >= options.SilenceSplitMicroseconds && IsNoSpaceCjk(last) && !IsLikelyContinuation(first))
+                rank = BreakRank.Pause;
+            else if (i - start >= (limit - start) / 2 && IsHiragana(last))
+            {
+                if (startsWord && gap >= options.SilenceSplitMicroseconds / 2) rank = BreakRank.ShortPause;
+                else if (IsFinalParticle(last) && gap > 0 && !IsLikelyContinuation(first)) rank = BreakRank.FinalParticle;
+                else if (startsWord) rank = IsParticle(last) || last is 'た' or 'る' ? BreakRank.Particle : BreakRank.ScriptChange;
+            }
+            if (rank <= bestRank) continue;
+            bestRank = rank;
+            best = i;
+        }
+        return best;
     }
 
     private static bool IsJapaneseContinuationBoundary(string previous, string next) =>
@@ -623,6 +692,16 @@ public static class AsrSubtitleSegmenter
             var start = FindToken(normalizedSource, token, cursor);
             if (start < 0) return null;
             starts[index] = start;
+            // Native word times sometimes skip the first characters after a
+            // full stop (よ。妨害 aligned as よ / 害). Keep the missing prefix
+            // with the next word without inventing a timestamp for it.
+            if (index > 0 && start > cursor && IsNoSpaceCjk(normalizedSource[start - 1]))
+            {
+                var prefix = start;
+                while (prefix > cursor && IsNoSpaceCjk(normalizedSource[prefix - 1])) prefix--;
+                if (prefix > 0 && SubtitlePunctuation.IsSentenceTerminator(normalizedSource, prefix - 1))
+                    starts[index] = prefix;
+            }
             cursor = start + token.Length;
         }
 

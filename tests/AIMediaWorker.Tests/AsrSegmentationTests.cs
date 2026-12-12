@@ -7,6 +7,102 @@ public sealed class AsrSegmentationTests
     private static readonly AsrSegmentationOptions DefaultOptions = new(1, 6, 2, 24, 0.6, 20);
 
     [Theory]
+    [InlineData("そうだよ", "。", "妨", "害用です。")]
+    [InlineData("うまくいった", "！", "次の", "仕事だ。")]
+    public void UnalignedPrefixAfterTerminatorBelongsToNextWord(string first, string mark, string missing, string next)
+    {
+        AsrWord[] words =
+        [
+            new() { Text = first, EndMicroseconds = 1_500_000 },
+            new() { Text = next, StartMicroseconds = 1_800_000, EndMicroseconds = 3_500_000 }
+        ];
+        var source = new AsrSegment { Text = first + mark + missing + next, Words = words, EndMicroseconds = 3_500_000 };
+        var result = AsrSubtitleSegmenter.Segment([source], DefaultOptions);
+        Assert.Equal([first + mark, missing + next], result.Select(c => c.Text));
+        Assert.Equal(words, result.SelectMany(c => c.Words!));
+        Assert.Equal(words[1].StartMicroseconds, result[1].StartMicroseconds);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TimedJapaneseBreakRewindsToPauseAndRechecksSuffix(bool characterLimit)
+    {
+        AsrWord[] words =
+        [
+            new() { Text = "もう伝えたってば", EndMicroseconds = 5_200_000 },
+            new() { Text = "言", StartMicroseconds = 5_600_000, EndMicroseconds = 6_000_000 },
+            new() { Text = "っとくけど", StartMicroseconds = 6_000_000, EndMicroseconds = 7_000_000 },
+            new() { Text = "今日も", StartMicroseconds = 7_000_000, EndMicroseconds = 8_000_000 },
+            new() { Text = "仕事です。", StartMicroseconds = 8_000_000, EndMicroseconds = 11_800_000 }
+        ];
+        var source = new AsrSegment { Text = string.Concat(words.Select(w => w.Text)), Words = words,
+            EndMicroseconds = words[^1].EndMicroseconds };
+        var options = characterLimit
+            ? DefaultOptions with { MaximumCueSeconds = 15, MaximumLines = 1, TargetCharactersPerLine = 9 }
+            : DefaultOptions;
+        var result = AsrSubtitleSegmenter.Segment([source], options);
+
+        Assert.Equal(["もう伝えたってば", "言っとくけど今日も", "仕事です。"], result.Select(c => c.Text));
+        Assert.Equal(5_200_000, result[0].EndMicroseconds);
+        Assert.Equal(5_600_000, result[1].StartMicroseconds);
+        Assert.Equal(words, result.SelectMany(c => c.Words!));
+    }
+
+    [Theory]
+    [InlineData("先生に聞くけど", "そう", "思います。", 800_000)]
+    [InlineData("先生に聞いて、", "理", "由を調べた。", 0)]
+    [InlineData("先生の話では", "理", "由がある。", 0)]
+    [InlineData("先生の話では", "サー", "ビスです。", 0)]
+    public void TimedJapaneseBreakKeepsFollowingWordTogether(string first, string head, string tail, long gap)
+    {
+        var source = new AsrSegment
+        {
+            Text = first + head + tail, EndMicroseconds = 7_500_000,
+            Words =
+            [
+                new() { Text = first, EndMicroseconds = 4_700_000 },
+                new() { Text = head, StartMicroseconds = 4_700_000 + gap, EndMicroseconds = 5_900_000 },
+                new() { Text = tail, StartMicroseconds = 5_900_000, EndMicroseconds = 7_500_000 }
+            ]
+        };
+        var stream = new AsrSubtitleStreamSegmenter(DefaultOptions);
+        var result = stream.Append([source]);
+        Assert.Equal([first, head + tail], result.Select(c => c.Text));
+        Assert.Empty(stream.Flush());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void JapaneseInterjectionStartsAtPauseBeforeDurationLimit(bool separateKana)
+    {
+        const string first = "もちろんバレても自分たちは捕まることはない安全地帯を構築した上でね";
+        const string rest = "暗号資産ってやっぱ便利だわ。";
+        var words = new List<AsrWord>
+        {
+            new() { Text = first, StartMicroseconds = 531_675_000, EndMicroseconds = 536_395_000 }
+        };
+        if (separateKana)
+            words.Add(new() { Text = "い", StartMicroseconds = 537_275_000, EndMicroseconds = 537_355_000 });
+        words.Add(new() { Text = separateKana ? "や" : "いや",
+            StartMicroseconds = separateKana ? 537_355_000 : 537_275_000, EndMicroseconds = 537_915_000 });
+        words.Add(new() { Text = rest, StartMicroseconds = 538_155_000, EndMicroseconds = 540_155_000 });
+        var source = new AsrSegment { Text = first + "いや" + rest, Words = words,
+            StartMicroseconds = words[0].StartMicroseconds, EndMicroseconds = words[^1].EndMicroseconds };
+
+        var result = AsrSubtitleSegmenter.Segment([source], DefaultOptions);
+        Assert.Equal([first, "いや" + rest], result.Select(c => c.Text));
+        Assert.Equal(536_395_000, result[0].EndMicroseconds);
+        Assert.Equal(537_275_000, result[1].StartMicroseconds);
+        Assert.Equal(words, result.SelectMany(c => c.Words!));
+
+        var longer = DefaultOptions with { MaximumCueSeconds = 10, TargetCharactersPerLine = 32 };
+        Assert.Equal(2, AsrSubtitleSegmenter.Segment([source], longer).Count);
+        Assert.Single(AsrSubtitleSegmenter.Segment([source], longer with { SilenceSplitSeconds = 1 }));
+    }
+
+    [Theory]
     [InlineData("コロシア", "ムにはあるからね。")]
     [InlineData("コロシアム", "にはあるからね。")]
     public void JapaneseHardCutMovesBackToTimedClause(string head, string tail)
