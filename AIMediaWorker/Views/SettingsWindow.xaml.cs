@@ -42,6 +42,7 @@ public sealed partial class SettingsWindow : Window
     public Array RtxModes { get; } = Enum.GetValues<RtxVideoSuperResolutionMode>();
     public IReadOnlyList<string> ToolbarIconSizeOptions { get; } = Array.AsReadOnly<string>([L("ToolbarIconSizeDefault"), L("ToolbarIconSizeLarge")]);
     // Every AI subtitle engine menu shares this order; voice input has no LLM translation option.
+    public IReadOnlyList<string> CaptionEngineModes => Array.AsReadOnly<string>([.. AiEngineModes, "Gemini Transcribe Live 1 + Hy-MT3"]);
     public IReadOnlyList<string> AiEngineModes { get; } = Array.AsReadOnly<string>([L("LiveCaptionEngineLocalOption"), L("LiveCaptionEngineCrispAsrOption"), L("LiveCaptionEngineGeminiOption")]);
     public IReadOnlyList<string> VoiceInputEngines { get; } = Array.AsReadOnly<string>([L("VoiceInputEngineLocalOption"), L("VoiceInputEngineGeminiOption")]);
     public Array AsrDevices { get; } = new[] { AsrDevice.Auto, AsrDevice.Cpu };
@@ -798,6 +799,7 @@ public sealed partial class SettingsWindow : Window
     // The engine menus list local ASR + LLM, CrispASR + Hy-MT3, then Gemini Live.
     private static int EngineIndex(LiveTranslateMode mode) => mode switch
     {
+        LiveTranslateMode.GeminiTranscribeHyMt => 3,
         LiveTranslateMode.GeminiLiveTranslate => 2,
         LiveTranslateMode.CrispAsrLiveTranslate => 1,
         _ => 0
@@ -805,6 +807,7 @@ public sealed partial class SettingsWindow : Window
 
     private static LiveTranslateMode EngineFromIndex(int index) => index switch
     {
+        3 => LiveTranslateMode.GeminiTranscribeHyMt,
         2 => LiveTranslateMode.GeminiLiveTranslate,
         1 => LiveTranslateMode.CrispAsrLiveTranslate,
         _ => LiveTranslateMode.LocalLlm

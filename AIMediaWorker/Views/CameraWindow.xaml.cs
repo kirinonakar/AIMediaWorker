@@ -269,7 +269,7 @@ public sealed partial class CameraWindow : Window
             {
                 CaptionButton.IsEnabled = false; await _liveAsr.StopAsync(); CaptionButton.Content = L("StartCaptionsText"); CaptionButton.IsEnabled = true; return;
             }
-            if (_settings.Llm.CaptionEngine == LiveTranslateMode.GeminiLiveTranslate)
+            if (_settings.Llm.CaptionEngine is LiveTranslateMode.GeminiLiveTranslate or LiveTranslateMode.GeminiTranscribeHyMt)
             {
                 CaptionButton.IsEnabled = false;
                 await StartGeminiCaptionsAsync();
@@ -350,7 +350,7 @@ public sealed partial class CameraWindow : Window
             return;
         }
 
-        var controller = new GeminiLiveCaptionController();
+        var controller = new GeminiLiveCaptionController(_settings.Llm.CaptionEngine == LiveTranslateMode.GeminiTranscribeHyMt ? _settings.Asr : null);
         controller.InputTranscriptionReceived += OnGeminiInput;
         controller.OutputTranscriptionReceived += OnGeminiOutput;
         controller.TurnCompleted += OnGeminiTurnCompleted;
@@ -500,7 +500,17 @@ public sealed partial class CameraWindow : Window
     {
         if (!ReferenceEquals(sender, _gemini)) return;
         var text = Normalize(transcription.Text);
-        if (text.Length == 0) return;
+        if (text.Length == 0)
+        {
+            if (transcription.Finished) _geminiTurnActive = false;
+            return;
+        }
+        if (transcription.IsInterim)
+        {
+            CaptionTranslationText.Text = text;
+            CaptionTranslationText.Visibility = Visibility.Visible;
+            return;
+        }
         if (!_geminiTurnActive)
         {
             _geminiTurnActive = true;

@@ -158,11 +158,12 @@ Every AI feature reads its own engine menu at the top of **Settings → Automati
 | Menu | Choices | Default |
 |---|---|---|
 | **Video, audio, batch engine** | Local ASR + LLM translation / Local ASR + Hy-MT3 translation / Gemini 4 Live Translate | Local ASR + Hy-MT3 translation |
-| **Windows and camera caption engine** | Same three choices | Local ASR + Hy-MT3 translation |
+| **Windows and camera caption engine** | Same three choices plus Gemini Transcribe Live 1 + Hy-MT3 | Local ASR + Hy-MT3 translation |
 | **Voice input engine** | Local ASR / Gemini Live | Local ASR |
 
 - **Local ASR + LLM translation** — the local CrispASR model transcribes, and the text LLM configured under **Settings → LLM** translates the resulting cues. Voice input uses the same local recognition without a translation step.
 - **Local ASR + Hy-MT3 translation** — the same local ASR path, translated in-process by `Hy-MT3-1.8B-Q8_0.gguf` ([tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)) through CrispASR's chat C ABI. Video and batch subtitles are transcribed first and translated ahead of playback; Windows and camera captions translate live. No text LLM provider or API key is needed.
+- **Gemini Transcribe Live 1 + Hy-MT3** — Windows and camera captions stream audio to Google using the Google API key. The local CrispASR runtime and Hy-MT3 model translate interim transcripts as you speak. Final translations replace the previews. No local speech recognition model is required.
 - **Gemini 4 Live Translate** — one cloud Live API session recognizes and translates the audio, so neither the local ASR model nor a text LLM is involved. See [Gemini 4 Live Translate](#gemini-4-live-translate).
 
 Batch jobs always transcribe with the local ASR model: the video/audio/batch engine only selects whether the generated cues are translated by Hy-MT3 or by the text LLM.

@@ -14,7 +14,7 @@ public enum ThinkingLevel { Default, Off, Low, Medium, High, XHigh, Max, Minimal
 // a text LLM, CrispAsrLiveTranslate runs CrispASR's streaming
 // recognition + Hy-MT3 translation pipeline, and GeminiLiveTranslate streams
 // the audio to the Gemini Live API.
-public enum LiveTranslateMode { LocalLlm, CrispAsrLiveTranslate, GeminiLiveTranslate }
+public enum LiveTranslateMode { LocalLlm, CrispAsrLiveTranslate, GeminiLiveTranslate, GeminiTranscribeHyMt }
 // Voice input either recognizes locally with the ASR model or streams the
 // microphone to the Gemini Live API.
 public enum VoiceInputMode { LocalAsr, GeminiLive }

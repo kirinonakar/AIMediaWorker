@@ -6,6 +6,47 @@ namespace AIMediaWorker.Tests;
 public sealed class GeminiLiveTranslateTests
 {
     [Fact]
+    public void TranscribeSetupRequestsOnlySourceText()
+    {
+        var setup = GeminiLiveTranslateClient.CreateSetupMessage(GeminiLiveTranslateClient.TranscribeModel, "ko", "ja")["setup"]!;
+        Assert.Equal("models/gemini-transcribe-live-1", setup["model"]!.GetValue<string>());
+        Assert.Equal("ja", setup["inputAudioTranscription"]!["languageCodes"]![0]!.GetValue<string>());
+        Assert.Equal("TEXT", setup["generationConfig"]!["responseModalities"]![0]!.GetValue<string>());
+        Assert.Null(setup["generationConfig"]!["translationConfig"]);
+        Assert.Null(setup["outputAudioTranscription"]);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3200)]
+    public void LoopbackFlushesOncePerPauseEvenWithoutAnotherPacket(int size)
+    {
+        var pause = new GeminiCaptionPause();
+        var quiet = new byte[size];
+        Assert.False(pause.Observe(quiet, 0));
+        Assert.False(pause.Observe([0, 1], 100));
+        Assert.False(pause.Observe(quiet, 700));
+        Assert.True(pause.Observe(quiet, 800));
+        Assert.False(pause.Observe(quiet, 10000));
+        Assert.False(pause.Observe([0, 255], 10100));
+        Assert.True(pause.Observe(quiet, 10800));
+    }
+
+    [Fact]
+    public void VoiceActivityEndFlushesOverMusicUnlessSpeechResumes()
+    {
+        var pause = new GeminiCaptionPause();
+        byte[] music = [0, 1];
+        Assert.False(pause.Observe(music, 0));
+        pause.OnVoiceActivity(false, 100);
+        pause.OnVoiceActivity(true, 500);
+        Assert.False(pause.Observe(music, 900));
+        pause.OnVoiceActivity(false, 1000);
+        Assert.True(pause.Observe(music, 1700));
+        Assert.False(pause.Observe(music, 2500));
+    }
+
+    [Fact]
     public void SetupMessageRequestsSourceAndTranslatedTranscripts()
     {
         var setup = GeminiLiveTranslateClient.CreateSetupMessage("gemini-4-live-translate", "ko", "ja");

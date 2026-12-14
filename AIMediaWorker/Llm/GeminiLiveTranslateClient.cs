@@ -40,6 +40,7 @@ internal interface IGeminiPlaybackSession : IAsyncDisposable
 /// </summary>
 public sealed class GeminiLiveTranslateClient : IGeminiPlaybackSession
 {
+    public const string TranscribeModel = "gemini-transcribe-live-1";
     public const string DefaultModel = "gemini-4-live-translate";
     private const string Endpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
     private readonly ClientWebSocket _socket = new();
@@ -153,6 +154,18 @@ public sealed class GeminiLiveTranslateClient : IGeminiPlaybackSession
         var inputTranscription = new JsonObject();
         if (!string.IsNullOrWhiteSpace(sourceLanguageCode))
             inputTranscription["languageCodes"] = new JsonArray(sourceLanguageCode);
+        if (model == TranscribeModel)
+        {
+            return new JsonObject
+            {
+                ["setup"] = new JsonObject
+                {
+                    ["model"] = $"models/{TranscribeModel}",
+                    ["inputAudioTranscription"] = inputTranscription,
+                    ["generationConfig"] = new JsonObject { ["responseModalities"] = new JsonArray("TEXT") }
+                }
+            };
+        }
         return new JsonObject
         {
             ["setup"] = new JsonObject

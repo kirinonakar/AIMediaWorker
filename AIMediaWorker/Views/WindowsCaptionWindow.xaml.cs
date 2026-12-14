@@ -208,10 +208,9 @@ public sealed partial class WindowsCaptionWindow : Window
                 SetStatus(L("WindowsCaptionStopped.Title"), L("WindowsCaptionStopped.Message"), InfoBarSeverity.Informational);
                 return;
             }
-            if (_settings.Llm.CaptionEngine == LiveTranslateMode.GeminiLiveTranslate)
+            if (_settings.Llm.CaptionEngine is LiveTranslateMode.GeminiLiveTranslate or LiveTranslateMode.GeminiTranscribeHyMt)
             {
-                // Gemini 4 Live Translate handles recognition and translation in
-                // one Live API session, so the local ASR model is not needed.
+                // Both Gemini caption modes use cloud speech recognition.
                 CaptionButton.IsEnabled = false;
                 await StartGeminiCaptionsAsync();
                 CaptionButton.IsEnabled = true;
@@ -312,7 +311,7 @@ public sealed partial class WindowsCaptionWindow : Window
         _geminiInterimCaption = string.Empty;
         _geminiTranslation = string.Empty;
         _geminiTurnActive = false;
-        var controller = new GeminiLiveCaptionController();
+        var controller = new GeminiLiveCaptionController(_settings.Llm.CaptionEngine == LiveTranslateMode.GeminiTranscribeHyMt ? _settings.Asr : null);
         controller.InputTranscriptionReceived += OnGeminiInputTranscription;
         controller.OutputTranscriptionReceived += OnGeminiOutputTranscription;
         controller.TurnCompleted += OnGeminiTurnCompleted;
@@ -533,7 +532,21 @@ public sealed partial class WindowsCaptionWindow : Window
     {
         if (!_translating) return;
         var text = NormalizeHistoryText(transcription.Text);
-        if (text.Length == 0) return;
+        if (text.Length == 0)
+        {
+            if (transcription.Finished) _geminiTurnActive = false;
+            return;
+        }
+        if (transcription.IsInterim)
+        {
+            if (!_latestTranslationIsDraft) AddTranslationToPrevious(_latestTranslationText);
+            _latestTranslationIsDraft = true;
+            _latestTranslationText = text;
+            _latestTranslationRevision++;
+            RebuildHistoryText();
+            UpdateCaptionFontSize();
+            return;
+        }
         var startsTurn = !_geminiTurnActive;
         if (startsTurn)
         {
@@ -595,7 +608,7 @@ public sealed partial class WindowsCaptionWindow : Window
 
     private void OnTranslateClick(object sender, RoutedEventArgs e)
     {
-        if (_settings.Llm.CaptionEngine is LiveTranslateMode.GeminiLiveTranslate or LiveTranslateMode.CrispAsrLiveTranslate)
+        if (_settings.Llm.CaptionEngine is LiveTranslateMode.GeminiLiveTranslate or LiveTranslateMode.GeminiTranscribeHyMt or LiveTranslateMode.CrispAsrLiveTranslate)
         {
             ApplyGeminiTranslationToggle();
             return;
