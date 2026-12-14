@@ -155,9 +155,6 @@ public sealed class SettingsService
         settings.Capture.CaptureFolder = string.IsNullOrWhiteSpace(settings.Capture.CaptureFolder) ? null : settings.Capture.CaptureFolder.Trim();
         settings.Llm ??= new LlmSettings();
         if (string.Equals(settings.Llm.Provider, "Unsloth", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(settings.Llm.Provider)) settings.Llm.Provider = "Unsloth Desktop";
-        settings.Llm.GeminiLiveModel = string.IsNullOrWhiteSpace(settings.Llm.GeminiLiveModel)
-            ? LlmSettings.DefaultGeminiLiveModel
-            : settings.Llm.GeminiLiveModel.Trim();
         settings.Llm.CachedModels ??= [];
         if (loadedSchemaVersion < 10)
         {

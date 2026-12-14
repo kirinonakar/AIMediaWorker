@@ -158,8 +158,8 @@ Every AI feature reads its own engine menu at the top of **Settings → Automati
 | Menu | Choices | Default |
 |---|---|---|
 | **Video, audio, batch engine** | Local ASR + LLM translation / Local ASR + Hy-MT3 translation / Gemini 4 Live Translate | Local ASR + Hy-MT3 translation |
-| **Windows and camera caption engine** | Same three choices plus Gemini Transcribe Live 1 + Hy-MT3 | Local ASR + Hy-MT3 translation |
-| **Voice input engine** | Local ASR / Gemini Live | Local ASR |
+| **Windows and camera caption engine** | Same three choices plus Gemini Transcribe Live 1 + Hy-MT3 | Gemini Transcribe Live 1 + Hy-MT3 |
+| **Voice input engine** | Local ASR / Gemini Transcribe Live 1 | Gemini Transcribe Live 1 |
 
 - **Local ASR + LLM translation** — the local CrispASR model transcribes, and the text LLM configured under **Settings → LLM** translates the resulting cues. Voice input uses the same local recognition without a translation step.
 - **Local ASR + Hy-MT3 translation** — the same local ASR path, translated in-process by `Hy-MT3-1.8B-Q8_0.gguf` ([tencent/Hy-MT3-1.8B-GGUF](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF)) through CrispASR's chat C ABI. Video and batch subtitles are transcribed first and translated ahead of playback; Windows and camera captions translate live. No text LLM provider or API key is needed.
@@ -176,7 +176,7 @@ Batch jobs always transcribe with the local ASR model: the video/audio/batch eng
 
 Gemini 4 Live Translate is the optional cloud live caption engine. A single Gemini Live API session recognizes the speech and produces the translation, so this engine needs neither the local ASR model nor a separate text LLM translation step.
 
-Select it in any engine menu above, set the **Gemini Live model** (default `gemini-4-live-translate`), and store a **Google** provider API key under **Settings → LLM**. The key is read from Windows Credential Manager. FFmpeg is required to decode audio.
+Select it for playback or captions and store a **Google** provider API key under **Settings → LLM**. The key is read from Windows Credential Manager. FFmpeg is required to decode audio.
 
 ### Video playback
 
@@ -240,7 +240,7 @@ Enable **VLM OCR** to recognize text with a vision language model instead of the
 
 ### Voice typing
 
-Press the microphone button to the right of **VLM** and wait for the ready message. Then click the desired input field in another app and start speaking. Speech is recognized in real time and inserted at that cursor position; press the microphone button again to stop. The **Voice input engine** selects local ASR (the ASR model and microphone from Settings) or Gemini Live (Google API key and Gemini Live model).
+Press the microphone button to the right of **VLM** and wait for the ready message. Then click the desired input field in another app and start speaking. Speech is recognized in real time and inserted at that cursor position; press the microphone button again to stop. The **Voice input engine** selects local ASR (the ASR model and microphone from Settings) or Gemini Transcribe Live 1 (default). The latter sends microphone audio to Google for transcription only and requires the Google API key in LLM settings.
 
 ### Capture only launch
 

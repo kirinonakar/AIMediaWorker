@@ -368,7 +368,7 @@ public sealed partial class CameraWindow : Window
         try
         {
             await controller.StartAsync((MicrophoneCombo.SelectedItem as CaptureDevice)?.Id, apiKey,
-                string.IsNullOrWhiteSpace(_settings.Llm.GeminiLiveModel) ? GeminiLiveTranslateClient.DefaultModel : _settings.Llm.GeminiLiveModel.Trim(),
+                GeminiLiveTranslateClient.DefaultModel,
                 LiveTranslateLanguages.Resolve(_settings.Llm.TranslationLanguage), sourceLanguage);
         }
         catch

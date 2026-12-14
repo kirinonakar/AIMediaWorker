@@ -596,9 +596,7 @@ internal sealed class AiWorkflowController : IAsyncDisposable
         _host.ShowSubtitlePanel();
         _host.EnableGeneratedSubtitleOverlay();
 
-        var model = string.IsNullOrWhiteSpace(_host.Settings.Llm.GeminiLiveModel)
-            ? GeminiLiveTranslateClient.DefaultModel
-            : _host.Settings.Llm.GeminiLiveModel.Trim();
+        var model = GeminiLiveTranslateClient.DefaultModel;
         var targetLanguage = LiveTranslateLanguages.Resolve(_host.Settings.Llm.TranslationLanguage);
         var sourceLanguage = string.Equals(_host.Settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
             ? null

@@ -145,7 +145,6 @@ public sealed class CaptureSettings
 
 public sealed class LlmSettings
 {
-    public const string DefaultGeminiLiveModel = "gemini-4-live-translate";
 
     public string Provider { get; set; } = "Unsloth Desktop";
     public string? Model { get; set; }
@@ -160,10 +159,9 @@ public sealed class LlmSettings
     public bool HyMtSubtitleContext { get; set; }
     public LiveTranslateMode MediaEngine { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
     // Engine for Windows captions and camera live captions.
-    public LiveTranslateMode CaptionEngine { get; set; } = LiveTranslateMode.CrispAsrLiveTranslate;
+    public LiveTranslateMode CaptionEngine { get; set; } = LiveTranslateMode.GeminiTranscribeHyMt;
     // Engine for capture voice input, which only needs a transcript.
-    public VoiceInputMode VoiceInput { get; set; } = VoiceInputMode.LocalAsr;
-    public string GeminiLiveModel { get; set; } = DefaultGeminiLiveModel;
+    public VoiceInputMode VoiceInput { get; set; } = VoiceInputMode.GeminiLive;
     public Dictionary<string, List<string>> CachedModels { get; set; } = [];
 }
 

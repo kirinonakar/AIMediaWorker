@@ -321,7 +321,7 @@ public sealed partial class WindowsCaptionWindow : Window
         StatusBar.IsOpen = false;
         try
         {
-            var model = string.IsNullOrWhiteSpace(_settings.Llm.GeminiLiveModel) ? GeminiLiveTranslateClient.DefaultModel : _settings.Llm.GeminiLiveModel.Trim();
+            var model = GeminiLiveTranslateClient.DefaultModel;
             var targetLanguage = LiveTranslateLanguages.Resolve(_settings.Llm.TranslationLanguage);
             var sourceLanguage = string.Equals(_settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
                 ? null

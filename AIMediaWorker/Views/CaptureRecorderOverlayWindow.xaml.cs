@@ -648,8 +648,6 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
 
     private async Task StartGeminiDictationAsync()
     {
-        // Voice input uses the source transcription of the same Live session the
-        // caption windows open; the translated transcript is simply ignored.
         var apiKey = ReadGoogleApiKey();
         if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException(L("GeminiLiveApiKeyMissingMessage"));
         var controller = new GeminiLiveCaptionController();
@@ -657,16 +655,13 @@ public sealed partial class CaptureRecorderOverlayWindow : Window
         controller.TurnCompleted += OnDictationGeminiTurnCompleted;
         controller.Failed += OnDictationGeminiFailed;
         _dictationGemini = controller;
-        var model = string.IsNullOrWhiteSpace(_settings.Llm.GeminiLiveModel)
-            ? GeminiLiveTranslateClient.DefaultModel
-            : _settings.Llm.GeminiLiveModel.Trim();
-        var targetLanguage = LiveTranslateLanguages.Resolve(_settings.Llm.TranslationLanguage);
         var sourceLanguage = string.Equals(_settings.Asr.Language, "auto", StringComparison.OrdinalIgnoreCase)
             ? null
             : LiveTranslateLanguages.TryResolve(_settings.Asr.Language, out var languageCode) ? languageCode : null;
         try
         {
-            await controller.StartAsync(_settings.Capture.MicrophoneDeviceId, apiKey, model, targetLanguage, sourceLanguage);
+            await controller.StartAsync(_settings.Capture.MicrophoneDeviceId, apiKey,
+                GeminiLiveTranslateClient.TranscribeModel, targetLanguageCode: string.Empty, sourceLanguageCode: sourceLanguage);
         }
         catch
         {
