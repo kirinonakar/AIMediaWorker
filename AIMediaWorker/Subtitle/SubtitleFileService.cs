@@ -34,13 +34,8 @@ public sealed class SubtitleFileService
             _ => throw new InvalidDataException("Unsupported subtitle format.")
         };
 
-    public async Task<SubtitleSaveResult> SaveAsync(
-        SubtitleTrack track,
-        string path,
-        SubtitleDisplayMode displayMode,
-        string fontFamily,
-        string? encodingName,
-        CancellationToken cancellationToken = default)
+    private static (string Text, SubtitleSaveResult Result) Render(
+        SubtitleTrack track, string path, SubtitleDisplayMode displayMode, string fontFamily)
     {
         var targetFormat = Path.GetExtension(path).ToLowerInvariant() switch
         {
@@ -56,8 +51,15 @@ public sealed class SubtitleFileService
         };
         var styleLoss = !track.Format.Equals(targetFormat, StringComparison.OrdinalIgnoreCase) &&
                         track.Cues.Any(cue => !string.IsNullOrWhiteSpace(cue.Style));
-        await File.WriteAllTextAsync(path, text, ResolveEncoding(encodingName), cancellationToken);
-        return new SubtitleSaveResult(targetFormat, styleLoss);
+        return (text, new SubtitleSaveResult(targetFormat, styleLoss));
+    }
+
+    public async Task<SubtitleSaveResult> SaveAsync(SubtitleTrack track, string path, SubtitleDisplayMode displayMode,
+        string fontFamily, string? encodingName, CancellationToken cancellationToken = default)
+    {
+        var output = Render(track, path, displayMode, fontFamily);
+        await WriteFilesAsync(path, output.Text, null, null, encodingName, false, cancellationToken);
+        return output.Result;
     }
 
     public static string GetMediaBaseName(string? mediaSource, string fallback)
@@ -72,30 +74,63 @@ public sealed class SubtitleFileService
         return name;
     }
 
+    public static string? GetOriginalPath(SubtitleTrack track, string selectedPath) =>
+        track.Cues.Any(cue => !string.IsNullOrWhiteSpace(cue.Text)) &&
+        track.Cues.Any(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText))
+            ? Path.ChangeExtension(selectedPath, ".original" + Path.GetExtension(selectedPath))
+            : null;
+
     public async Task<SubtitleDocumentSaveResult> SaveDocumentAsync(
         SubtitleTrack track, string selectedPath, string? mediaSource, SubtitleDisplayMode displayMode,
-        string fontFamily, string? encodingName, CancellationToken cancellationToken = default)
+        string fontFamily, string? encodingName, CancellationToken cancellationToken = default,
+        bool overwriteOriginal = false)
     {
-        var hasBoth = track.Cues.Any(cue => !string.IsNullOrWhiteSpace(cue.Text)) &&
-            track.Cues.Any(cue => !string.IsNullOrWhiteSpace(cue.TranslatedText));
-        if (!hasBoth)
-        {
-            var single = await SaveAsync(track, selectedPath, displayMode, fontFamily, encodingName, cancellationToken);
-            return new(selectedPath, null, single.TargetFormat, single.HasStyleLoss);
-        }
+        // Media names are picker suggestions only. Render both streams before yielding.
+        var originalPath = GetOriginalPath(track, selectedPath);
+        var primary = Render(track, selectedPath, originalPath is null ? displayMode : SubtitleDisplayMode.Translation, fontFamily);
+        var original = originalPath is null ? null : Render(track, originalPath, SubtitleDisplayMode.Original, fontFamily).Text;
+        await WriteFilesAsync(selectedPath, primary.Text, originalPath, original, encodingName, overwriteOriginal, cancellationToken);
+        return new(selectedPath, originalPath, primary.Result.TargetFormat, primary.Result.HasStyleLoss);
+    }
 
-        var directory = Path.GetDirectoryName(Path.GetFullPath(selectedPath))!;
-        var name = GetMediaBaseName(mediaSource, Path.GetFileNameWithoutExtension(selectedPath));
-        var extension = Path.GetExtension(selectedPath);
-        var translationPath = Path.Combine(directory, name + extension);
-        var originalPath = Path.Combine(directory, name + ".original" + extension);
-        // Preserve the original before writing the translation to the video's matching filename.
-        var original = await SaveAsync(track, originalPath, SubtitleDisplayMode.Original,
-            fontFamily, encodingName, cancellationToken);
-        var translation = await SaveAsync(track, translationPath, SubtitleDisplayMode.Translation,
-            fontFamily, encodingName, cancellationToken);
-        return new(translationPath, originalPath, translation.TargetFormat,
-            original.HasStyleLoss || translation.HasStyleLoss);
+    private static async Task WriteFilesAsync(string path, string text, string? companion, string? original,
+        string? encodingName, bool overwriteOriginal, CancellationToken token)
+    {
+        var encoding = ResolveEncoding(encodingName);
+        var directory = Path.GetDirectoryName(Path.GetFullPath(path))!;
+        var temp = Path.Combine(directory, Path.GetRandomFileName());
+        var second = temp + ".original";
+        var backup = temp + ".bak";
+        var replaced = false;
+        try
+        {
+            await File.WriteAllTextAsync(temp, text, encoding, token).ConfigureAwait(false);
+            if (companion is not null)
+                await File.WriteAllTextAsync(second, original!, encoding, token).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            if (companion is not null)
+            {
+                if (overwriteOriginal && File.Exists(companion))
+                {
+                    File.Replace(second, companion, backup);
+                    replaced = true;
+                }
+                else File.Move(second, companion);
+            }
+            try { File.Move(temp, path, overwrite: true); }
+            catch
+            {
+                if (replaced) File.Move(backup, companion!, overwrite: true);
+                else if (companion is not null) File.Delete(companion);
+                throw;
+            }
+            if (replaced) File.Delete(backup);
+        }
+        finally
+        {
+            File.Delete(temp);
+            File.Delete(second);
+        }
     }
 
     public static System.Text.Encoding ResolveEncoding(string? encodingName)

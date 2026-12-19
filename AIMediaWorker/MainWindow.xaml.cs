@@ -403,7 +403,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
             await WaitForFirstUiFrameAsync();
             await _playbackInitializationTask;
             StatusText.Text = _playback.IsAvailable ? L("StatusLibmpvReady") : L("StatusPlaybackUnavailable");
-            await _mediaSession.OpenPendingAsync();
+            if (!await _subtitleSession.StartRecoveryAsync()) await _mediaSession.OpenPendingAsync();
             await recentLoad;
             _chrome.ApplyTheme(_settings.General.Theme);
         }
@@ -1044,6 +1044,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         try
         {
             if (!await _subtitleSession.ConfirmCloseAsync()) return;
+            _subtitleSession.StopRecovery();
 
             _shutdownTask ??= ShutdownAsync();
             await _shutdownTask;

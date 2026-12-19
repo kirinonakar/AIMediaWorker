@@ -28,10 +28,12 @@ public static class AssParser
             {
                 StartMicroseconds = SubtitleTime.Parse(start),
                 EndMicroseconds = SubtitleTime.Parse(end),
-                Text = cueText.Replace("\\N", Environment.NewLine).Replace("\\n", Environment.NewLine),
                 Style = values.GetValueOrDefault("Style"),
-                Speaker = values.GetValueOrDefault("Name")
+                Speaker = values.GetValueOrDefault("Name"),
+                AssFields = values,
+                Text = cueText.Replace("\\N", Environment.NewLine).Replace("\\n", Environment.NewLine)
             };
+            foreach (var key in new[] { "Start", "End", "Text", "Name", "Style" }) values.Remove(key);
             cue.Validate();
             track.Cues.Add(cue);
         }

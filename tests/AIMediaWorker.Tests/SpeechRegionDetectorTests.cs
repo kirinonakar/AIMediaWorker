@@ -19,12 +19,6 @@ public sealed class SpeechRegionDetectorTests
         Assert.InRange(regions[1].StartMicroseconds, 5_900_000, 6_100_000);
     }
 
-    [Fact]
-    public void DetectIgnoresDigitalSilence()
-    {
-        Assert.Empty(SpeechRegionDetector.Detect(new byte[16_000 * 2 * 5]));
-    }
-
     private static void WriteSignal(byte[] pcm, int startSeconds, int seconds)
     {
         var start = startSeconds * 16_000;

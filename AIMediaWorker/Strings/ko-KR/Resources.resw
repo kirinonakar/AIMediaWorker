@@ -283,4 +283,9 @@ SHA-256: {3}
   <data name="GeminiLiveDisconnectedMessage"><value>실시간 번역 세션이 종료되었습니다. 자막을 다시 시작하면 재연결합니다.</value></data><data name="StatusGeminiLiveStreaming"><value>Gemini 4 Live Translate로 실시간 자막을 전송하는 중…</value></data>
   <data name="HyMtContextSetting.Content"><value>Hy-MT3 번역에 이전 자막 활용 (실험적)</value></data>
   <data name="StatusAiCancelling"><value>취소 요청을 보냈습니다. 진행 중인 작업이 끝나기를 기다리고 있습니다…</value></data>
+  <data name="RecoveryTitle"><value>자막 복구</value></data>
+  <data name="RecoveryPrompt"><value>{0}에 자동 저장된 자막 {1}개를 복구할까요? 복구하면 시작 시 지정한 파일 대신 편집 사본을 엽니다.</value></data>
+  <data name="RecoveryRestore"><value>복구</value></data>
+  <data name="RecoveryError"><value>자막 복구 파일 처리 실패 — {0}</value></data>
+  <data name="OverwriteBilingualPrompt"><value>다음 경로에 저장하고 기존 파일을 덮어쓸까요?&#10;번역 — {0}&#10;원문 — {1}</value></data>
 </root>

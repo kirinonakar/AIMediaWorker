@@ -8,7 +8,7 @@ public sealed class SubtitleSaveTests
     [InlineData("srt", SubtitleDisplayMode.Original)]
     [InlineData("vtt", SubtitleDisplayMode.OriginalAndTranslation)]
     [InlineData("ass", SubtitleDisplayMode.OriginalAndTranslation)]
-    public async Task SavesBothLanguagesWithMediaNamesRegardlessOfDisplayMode(string extension, SubtitleDisplayMode mode)
+    public async Task SavesBothLanguagesWithSelectedNameRegardlessOfDisplayMode(string extension, SubtitleDisplayMode mode)
     {
         var directory = Path.Combine(Path.GetTempPath(), $"aimw-save-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
@@ -23,8 +23,9 @@ public sealed class SubtitleSaveTests
             });
             var result = await service.SaveDocumentAsync(track, Path.Combine(directory, $"chosen.{extension}"),
                 "https://example.com/videos/My%20Movie.mp4?token=ignored", mode, "Arial", "utf-8");
-            Assert.Equal(Path.Combine(directory, $"My Movie.{extension}"), result.PrimaryPath);
-            Assert.Equal(Path.Combine(directory, $"My Movie.original.{extension}"), result.OriginalPath);
+            Assert.Equal(Path.Combine(directory, $"chosen.{extension}"), result.PrimaryPath);
+            Assert.Equal(Path.Combine(directory, $"chosen.original.{extension}"), result.OriginalPath);
+            Assert.False((await File.ReadAllBytesAsync(result.PrimaryPath)).AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble));
             var translation = await service.LoadAsync(result.PrimaryPath, "utf-8");
             var original = await service.LoadAsync(result.OriginalPath!, "utf-8");
             Assert.Equal("번역 자막", Assert.Single(translation.ActiveTrack!.Cues).Text);

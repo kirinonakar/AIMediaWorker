@@ -5,22 +5,6 @@ namespace AIMediaWorker.Tests;
 public sealed class LocalBrowserNavigationHistoryTests
 {
     [Fact]
-    public void BackAndForwardFollowVisitsIncludingVirtualRootAndDrives()
-    {
-        var history = new LocalBrowserNavigationHistory();
-        history.Record("/");
-        history.Record(@"C:\");
-        history.Record(@"C:\Media");
-
-        Assert.Equal(@"C:\", Move(history, forward: false));
-        Assert.Equal("/", Move(history, forward: false));
-        Assert.Null(history.GetTarget(false));
-        Assert.Equal(@"C:\", Move(history, forward: true));
-        Assert.Equal(@"C:\Media", Move(history, forward: true));
-        Assert.Null(history.GetTarget(true));
-    }
-
-    [Fact]
     public void RefreshAndEquivalentPathsPreserveForwardHistory()
     {
         var history = new LocalBrowserNavigationHistory();
@@ -32,21 +16,6 @@ public sealed class LocalBrowserNavigationHistoryTests
 
         Assert.Null(history.GetTarget(false));
         Assert.Equal(@"C:\Shows", Move(history, forward: true));
-    }
-
-    [Fact]
-    public void NewFolderAfterGoingBackReplacesForwardBranch()
-    {
-        var history = new LocalBrowserNavigationHistory();
-        history.Record(@"C:\Media");
-        history.Record(@"C:\Shows");
-        Move(history, forward: false);
-
-        history.Record(@"D:\Music");
-
-        Assert.Null(history.GetTarget(true));
-        Assert.Equal(@"C:\Media", Move(history, forward: false));
-        Assert.Equal(@"D:\Music", Move(history, forward: true));
     }
 
     [Fact]

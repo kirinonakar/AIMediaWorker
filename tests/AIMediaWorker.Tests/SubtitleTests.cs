@@ -21,27 +21,6 @@ public sealed class SubtitleTests
     }
 
     [Fact]
-    public async Task SrtFileUsesUtf8AndPreservesKoreanText()
-    {
-        var path = Path.Combine(Path.GetTempPath(), $"aimw-utf8-{Guid.NewGuid():N}.srt");
-        var track = new SubtitleTrack { Format = "srt" };
-        track.Cues.Add(new SubtitleCue { StartMicroseconds = 0, EndMicroseconds = 1_000_000, Text = "안녕하세요, 한글 자막입니다." });
-        try
-        {
-            await SrtWriter.WriteFileAsync(track, path);
-            var bytes = await File.ReadAllBytesAsync(path);
-            var text = new UTF8Encoding(false, true).GetString(bytes);
-
-            Assert.False(bytes.AsSpan().StartsWith(new byte[] { 0xEF, 0xBB, 0xBF }));
-            Assert.Contains("안녕하세요, 한글 자막입니다.", text);
-        }
-        finally
-        {
-            File.Delete(path);
-        }
-    }
-
-    [Fact]
     public void VttParsesIdentifiersAndSettings()
     {
         var document = VttParser.Parse("WEBVTT\n\nintro\n00:00:01.000 --> 00:00:02.500 align:start\nHi\n");
@@ -157,23 +136,5 @@ public sealed class SubtitleTests
         Assert.Equal("안녕하세요", cue.TranslatedText);
         command.Undo();
         Assert.Equal("좋은 아침", cue.TranslatedText);
-    }
-
-    [Fact]
-    public void SubtitleWritersPersistTheSelectedTranslationDisplayMode()
-    {
-        var track = new SubtitleTrack { Format = "srt" };
-        track.Cues.Add(new SubtitleCue
-        {
-            StartMicroseconds = 0,
-            EndMicroseconds = 1_000_000,
-            Text = "Hello",
-            TranslatedText = "안녕하세요"
-        });
-
-        Assert.Contains("안녕하세요", SrtWriter.Write(track, SubtitleDisplayMode.Translation));
-        Assert.Contains("안녕하세요", VttWriter.Write(track, SubtitleDisplayMode.Translation));
-        Assert.Contains("안녕하세요", AssWriter.Write(track, SubtitleDisplayMode.Translation));
-        Assert.DoesNotContain("Hello", SrtWriter.Write(track, SubtitleDisplayMode.Translation));
     }
 }

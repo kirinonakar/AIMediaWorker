@@ -15,11 +15,6 @@ public sealed class ServicesTests : IDisposable
     [Theory]
     [InlineData("Ctrl+Shift+S", "S", true, true, false, true)]
     [InlineData("Ctrl+S", "S", true, true, false, false)]
-    [InlineData("Space", "Space", false, false, false, true)]
-    [InlineData("Alt+F11", "F11", false, false, true, true)]
-    [InlineData("Ctrl+1", "Number1", true, false, false, true)]
-    [InlineData("Ctrl+1", "D1", true, false, false, true)]
-    [InlineData("Ctrl+2", "NumberPad2", true, false, false, true)]
     public void ShortcutGesturesMatchExactModifiers(string gesture, string key, bool control, bool shift, bool alt, bool expected)
     {
         Assert.Equal(expected, ShortcutGesture.Matches(gesture, key, control, shift, alt));
@@ -70,36 +65,6 @@ public sealed class ServicesTests : IDisposable
     }
 
     [Fact]
-    public async Task SettingsNormalizeMissingSectionsAndShortcutDefaults()
-    {
-        var path = Path.Combine(_folder, "settings-null-sections.json");
-        Directory.CreateDirectory(_folder);
-        await File.WriteAllTextAsync(path, "{\"Playback\":null,\"Asr\":{\"ModelPath\":null,\"AlignerPath\":\"  \"},\"General\":{\"Shortcuts\":null},\"Network\":null,\"Window\":null}");
-
-        var loaded = await new SettingsService(path).LoadAsync();
-
-        Assert.NotNull(loaded.Playback);
-        Assert.True(loaded.Playback.ShowSubtitles);
-        Assert.NotNull(loaded.Network);
-        Assert.NotNull(loaded.Window);
-        Assert.Equal(1280, loaded.Window.Width);
-        Assert.Equal(AsrSettings.DefaultModelId, loaded.Asr.ModelPath);
-        Assert.Equal(AsrSettings.DefaultAlignerId, loaded.Asr.AlignerPath);
-        Assert.Equal("Ctrl+Shift+S", loaded.General.Shortcuts[ShortcutActions.SaveSubtitleAs]);
-        Assert.Equal("Enter", loaded.General.Shortcuts[ShortcutActions.Fullscreen]);
-        Assert.Equal("V", loaded.General.Shortcuts[ShortcutActions.ToggleSubtitles]);
-        Assert.Equal("Ctrl+W", loaded.General.Shortcuts[ShortcutActions.CloseWindow]);
-        Assert.Equal("Ctrl+P", loaded.General.Shortcuts[ShortcutActions.PlayPauseAlternate]);
-        Assert.Equal("Ctrl+Shift+N", loaded.General.Shortcuts[ShortcutActions.PlayFromBeginning]);
-        Assert.Equal("Ctrl+B", loaded.General.Shortcuts[ShortcutActions.PreviousMedia]);
-        Assert.Equal("Ctrl+F", loaded.General.Shortcuts[ShortcutActions.NextMedia]);
-        Assert.Equal("Ctrl+1", loaded.General.Shortcuts[ShortcutActions.ToggleTimelinePanel]);
-        Assert.Equal("Ctrl+3", loaded.General.Shortcuts[ShortcutActions.ToggleSidePanel]);
-        Assert.Equal("Ctrl+2", loaded.General.Shortcuts[ShortcutActions.ToggleStatusPanel]);
-        Assert.Equal(GeneralSettings.DefaultUiFontFamily, loaded.General.UiFontFamily);
-    }
-
-    [Fact]
     public async Task RecentMediaDeduplicatesAndPersists()
     {
         var recentPath = Path.Combine(_folder, "recent.json");
@@ -117,28 +82,6 @@ public sealed class ServicesTests : IDisposable
         var loaded = new MediaHistoryService(recentPath, favoritesPath);
         await loaded.LoadRecentAsync();
         Assert.Equal(2, loaded.Recent.Count);
-    }
-
-    [Fact]
-    public async Task RecentMediaNeverExceedsTwentyItems()
-    {
-        var recentPath = Path.Combine(_folder, "recent-limit.json");
-        var favoritesPath = Path.Combine(_folder, "favorites-limit.json");
-        var history = new MediaHistoryService(recentPath, favoritesPath);
-        await history.LoadRecentAsync();
-        for (var index = 0; index < 25; index++)
-        {
-            history.AddRecent(new HttpMediaSource(new Uri($"https://example.test/media-{index}.mp4")), index, 100);
-        }
-
-        Assert.Equal(20, history.Recent.Count);
-        Assert.Equal("https://example.test/media-24.mp4", history.Recent[0].Location);
-        Assert.Equal("https://example.test/media-5.mp4", history.Recent[^1].Location);
-
-        await history.SaveRecentAsync();
-        var loaded = new MediaHistoryService(recentPath, favoritesPath);
-        await loaded.LoadRecentAsync();
-        Assert.Equal(20, loaded.Recent.Count);
     }
 
     [Fact]

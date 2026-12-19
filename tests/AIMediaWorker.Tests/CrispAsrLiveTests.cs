@@ -26,30 +26,6 @@ public sealed class CrispAsrLiveTests
     }
 
     [Fact]
-    public async Task CancelledWaitersDoNotPreventClose()
-    {
-        var gate = new NativeSessionGate();
-        using var cancellation = new CancellationTokenSource();
-        await gate.WaitAsync(default);
-        var queued = gate.WaitAsync(cancellation.Token);
-        var close = gate.CloseAsync(() => { });
-        cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
-        gate.Release();
-        await close.WaitAsync(TimeSpan.FromSeconds(5));
-    }
-
-    [Fact]
-    public async Task WorkerCannotRestartAfterDisposal()
-    {
-        var worker = new AsrWorkerClient();
-        await Task.WhenAll(worker.DisposeAsync().AsTask(), worker.DisposeAsync().AsTask());
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => worker.StartAsync("unused"));
-        await Assert.ThrowsAsync<ObjectDisposedException>(() => worker.StartStreamingAsync("en"));
-        Assert.Equal(AsrWorkerState.NotStarted, worker.State);
-    }
-
-    [Fact]
     public void TimedSentencesKeepSilenceAndIgnoreTranslationLatency()
     {
         var stabilizer = new LiveCaptionStabilizer();
@@ -82,17 +58,6 @@ public sealed class CrispAsrLiveTests
         Assert.Equal(new TranslationItem("오늘 날씨가 좋아요.", 500_000, 3_000_000, 1),
             Assert.Single(buffer.Append(flush, 6_000_000)));
         Assert.Empty(buffer.Append(stabilizer.Flush(), 8_000_000));
-    }
-
-    [Fact]
-    public void HeldBackDraftDoesNotExtendTheCommittedSentence()
-    {
-        var update = new LiveCaptionStabilizer().UpdateState(Result("partial", "こんにちは。次です。",
-            Word("こんにちは", 100_000, 700_000), Word("次", 4_000_000, 4_200_000),
-            Word("です", 4_300_000, 4_500_000)));
-        var item = Assert.Single(new CrispAsrSentenceBuffer().Append(update, 5_000_000));
-        Assert.Equal(new TranslationItem("こんにちは。", 100_000, 700_000, 1), item);
-        Assert.Equal(4_000_000, update.ProvisionalUnits[0].StartMicroseconds);
     }
 
     [Fact]

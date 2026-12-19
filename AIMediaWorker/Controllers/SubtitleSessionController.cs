@@ -16,6 +16,15 @@ internal sealed class SubtitleSessionController
 {
     private readonly SubtitleFileService _files = new();
     private readonly SubtitleSessionHost _host;
+    private readonly SubtitleRecovery _recovery = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AIMediaWorker", "Recovery"));
+    private readonly Microsoft.UI.Xaml.DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(10) };
+    private long _checkpoint = -1;
+    private int _generation;
+    private bool _writing;
+    private bool _saving;
+    private bool _monitoring;
+    private bool _stopped;
 
     public SubtitleSessionController(SubtitleSessionHost host)
     {
@@ -25,11 +34,94 @@ internal sealed class SubtitleSessionController
 
     public SubtitleDocument Document { get; private set; }
 
+    public async Task<bool> StartRecoveryAsync()
+    {
+        try
+        {
+            var saved = await _recovery.ReadAsync();
+            if (_stopped || saved is null) return false;
+            var (document, savedAt) = saved.Value;
+            var dialog = new ContentDialog
+            {
+                Title = L("RecoveryTitle"),
+                Content = F("RecoveryPrompt", savedAt.LocalDateTime, document.ActiveTrack!.Cues.Count),
+                PrimaryButtonText = L("RecoveryRestore"),
+                SecondaryButtonText = L("DiscardButton"),
+                DefaultButton = ContentDialogButton.Primary
+            };
+            var choice = await _host.Dialogs.ShowAsync(dialog);
+            if (_stopped) return false;
+            if (choice == ContentDialogResult.Secondary)
+            {
+                _recovery.Clear();
+                return false;
+            }
+            if (Document.IsDirty && !await ConfirmDiscardChangesAsync(L("ActionLoadSubtitle"))) return false;
+            Bind(document);
+            document.MarkDirty();
+            _checkpoint = document.Revision;
+            _host.DocumentLoaded(document);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            try { _recovery.Quarantine(); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            _host.SetStatus(F("RecoveryError", exception.Message));
+            return false;
+        }
+        finally
+        {
+            if (!_stopped)
+            {
+                _monitoring = true;
+                _timer.Tick += OnRecoveryTick;
+                _timer.Start();
+            }
+        }
+    }
+
+    private async void OnRecoveryTick(object? sender, object e)
+    {
+        var document = Document;
+        if (!_monitoring || _writing || !document.IsDirty || document.Revision == _checkpoint) return;
+        var generation = _generation;
+        var revision = document.Revision;
+        _writing = true;
+        try
+        {
+            await _recovery.SaveAsync(document, () => generation == _generation && document.IsDirty);
+            if (generation == _generation) _checkpoint = revision;
+        }
+        catch (Exception exception) { _host.SetStatus(F("RecoveryError", exception.Message)); }
+        finally { _writing = false; }
+    }
+
+    private void ClearRecovery()
+    {
+        if (!_monitoring) return;
+        _generation++;
+        _checkpoint = -1;
+        try { _recovery.Clear(); }
+        catch (Exception exception) { _host.SetStatus(F("RecoveryError", exception.Message)); }
+    }
+
+    public void StopRecovery()
+    {
+        _stopped = true;
+        _timer.Stop();
+        _timer.Tick -= OnRecoveryTick;
+        ClearRecovery();
+        _monitoring = false;
+    }
+
     public void Bind(SubtitleDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
         var track = document.EnsureTrack();
         if (document.FilePath is null && track.Cues.Count == 0) document.MarkSaved();
+        if (!ReferenceEquals(Document, document)) ClearRecovery();
         Document = document;
         _host.DocumentChanged(document);
     }
@@ -86,6 +178,7 @@ internal sealed class SubtitleSessionController
 
     public async Task SaveAsAsync()
     {
+        var document = Document;
         try
         {
             var picker = new FileSavePicker(Microsoft.UI.Win32Interop.GetWindowIdFromWindow(_host.WindowHandle))
@@ -97,7 +190,7 @@ internal sealed class SubtitleSessionController
             picker.FileTypeChoices.Add(L("WebVttFileType"), [".vtt"]);
             picker.FileTypeChoices.Add(L("AssFileType"), [".ass"]);
             var file = await picker.PickSaveFileAsync();
-            if (file is not null) await SaveAsync(file.Path);
+            if (file is not null && Document == document) await SaveAsync(file.Path, picked: true);
         }
         catch (Exception exception)
         {
@@ -106,12 +199,31 @@ internal sealed class SubtitleSessionController
         }
     }
 
-    public async Task SaveAsync(string path)
+    private async Task SaveAsync(string path, bool picked = false)
     {
-        var track = Document.ActiveTrack;
-        if (track is null) return;
+        var document = Document;
+        var track = document.ActiveTrack;
+        if (track is null || _saving) return;
+        _saving = true;
         try
         {
+            var companion = SubtitleFileService.GetOriginalPath(track, path);
+            var overwrite = companion is not null && File.Exists(companion);
+            if (overwrite || (!picked && companion is not null && File.Exists(path)))
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = L("UnsavedChangesTitle"),
+                    Content = F("OverwriteBilingualPrompt", path, companion!),
+                    PrimaryButtonText = L("SaveButtonText"),
+                    CloseButtonText = L("CancelButtonText"),
+                    DefaultButton = ContentDialogButton.Close
+                };
+                if (await _host.Dialogs.ShowAsync(dialog) != ContentDialogResult.Primary) return;
+            }
+            if (Document != document || track != document.ActiveTrack ||
+                companion != SubtitleFileService.GetOriginalPath(track, path)) return;
+            var revision = document.Revision;
             var settings = _host.GetSettings();
             var result = await _files.SaveDocumentAsync(
                 track,
@@ -119,9 +231,15 @@ internal sealed class SubtitleSessionController
                 _host.GetPlaybackSource(),
                 _host.GetDisplayMode() ?? SubtitleDisplayMode.Original,
                 settings.Subtitle.FontFamily,
-                settings.Subtitle.Encoding);
+                settings.Subtitle.Encoding, overwriteOriginal: overwrite);
+            if (Document != document || track != document.ActiveTrack) return;
             track.Format = result.TargetFormat;
-            Document.MarkSaved(result.PrimaryPath);
+            document.FilePath = result.PrimaryPath;
+            if (revision == document.Revision)
+            {
+                document.MarkSaved();
+                ClearRecovery();
+            }
             var savedPaths = result.OriginalPath is null
                 ? result.PrimaryPath : $"{result.PrimaryPath}, {result.OriginalPath}";
             _host.SetStatus(result.HasStyleLoss ? F("StatusSavedStyleLoss", savedPaths) : F("StatusSaved", savedPaths));
@@ -130,6 +248,7 @@ internal sealed class SubtitleSessionController
         {
             await _host.Dialogs.ShowMessageAsync(L("SaveErrorTitle"), exception.Message);
         }
+        finally { _saving = false; }
     }
 
     public Task<bool> ConfirmDiscardChangesAsync(string action) =>

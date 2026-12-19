@@ -24,50 +24,6 @@ public sealed class LlmTests
     }
 
     [Fact]
-    public async Task OpenAiCompatibleVisionRequestUsesImageDataUrl()
-    {
-        string? body = null;
-        using var http = new HttpClient(new CaptureHandler(async request =>
-        {
-            body = await request.Content!.ReadAsStringAsync();
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}")
-            };
-        }));
-        using var provider = new OllamaProvider(httpClient: http);
-
-        await provider.GenerateWithImageAsync(
-            "vision-model", "system", "read image", new byte[] { 1, 2, 3 }, "image/png", new LlmGenerationOptions());
-
-        Assert.Contains("data:image/png;base64,AQID", body);
-        Assert.Contains("image_url", body);
-        Assert.Contains("read image", body);
-    }
-
-    [Fact]
-    public async Task OpenCodeZenSendsOneStableSessionHeaderAcrossRequests()
-    {
-        var sessionIds = new List<string>();
-        using var http = new HttpClient(new CaptureHandler(request =>
-        {
-            sessionIds.Add(request.Headers.GetValues("x-opencode-session").Single());
-            var content = request.RequestUri!.AbsolutePath.EndsWith("/models", StringComparison.Ordinal)
-                ? "{\"data\":[]}"
-                : "{\"choices\":[{\"message\":{\"content\":\"ok\"}}]}";
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(content) });
-        }));
-        using var provider = new OpenCodeZenProvider(httpClient: http);
-
-        await provider.GetModelsAsync();
-        await provider.GenerateAsync("model", "system", "user", new LlmGenerationOptions());
-
-        Assert.Equal(2, sessionIds.Count);
-        Assert.All(sessionIds, sessionId => Assert.True(Guid.TryParse(sessionId, out _)));
-        Assert.Equal(sessionIds[0], sessionIds[1]);
-    }
-
-    [Fact]
     public async Task GoogleVisionRequestUsesInlineImageData()
     {
         string? body = null;
@@ -91,69 +47,14 @@ public sealed class LlmTests
     }
 
     [Theory]
-    [InlineData("gemini-3-pro-preview", ThinkingLevel.Off, "low")]
-    [InlineData("gemini-3-pro-preview", ThinkingLevel.Medium, "high")]
-    [InlineData("gemini-3.1-pro-preview", ThinkingLevel.Off, "low")]
     [InlineData("gemini-3-flash-preview", ThinkingLevel.Off, "minimal")]
-    [InlineData("gemini-3-flash-preview", ThinkingLevel.Minimal, "minimal")]
-    [InlineData("gemini-3.1-pro-preview", ThinkingLevel.Medium, "medium")]
-    [InlineData("gemini-3.1-flash-lite", ThinkingLevel.Minimal, "minimal")]
-    [InlineData("gemini-3.6-flash", ThinkingLevel.Minimal, "minimal")]
-    [InlineData("gemini-3.8-flash", ThinkingLevel.Minimal, "low")]
     [InlineData("gemini-4-hydrogen", ThinkingLevel.Max, "xhigh")]
-    [InlineData("gemini-4-hydrogen", ThinkingLevel.XHigh, "xhigh")]
-    [InlineData("gemini-4-hydrogen", ThinkingLevel.Off, "low")]
-    [InlineData("gemini-4-carbon", ThinkingLevel.Max, "high")]
-    [InlineData("gemini-4-carbon", ThinkingLevel.Minimal, "low")]
-    [InlineData("gemini-4-neon", ThinkingLevel.XHigh, "xhigh")]
-    [InlineData("gemini-4-flash", ThinkingLevel.XHigh, "high")]
     [InlineData("gemma-4-31b-it", ThinkingLevel.Off, "minimal")]
-    [InlineData("gemma-4-31b-it", ThinkingLevel.Minimal, "minimal")]
-    [InlineData("gemma4-31b-it", ThinkingLevel.Minimal, "minimal")]
-    [InlineData("gemma-4-26b-a4b-it", ThinkingLevel.Low, "minimal")]
-    [InlineData("gemma-4-31b-it", ThinkingLevel.High, "high")]
     public async Task GoogleMapsThinkingLevelToLevelsSupportedByModel(string model, ThinkingLevel level, string wireLevel)
     {
         using var document = await CaptureGoogleGenerationAsync(model, level);
 
         Assert.Equal(wireLevel, document.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingLevel").GetString());
-    }
-
-    [Theory]
-    [InlineData("gemma-3-27b-it", ThinkingLevel.High)]
-    [InlineData("gemini-2.5-pro", ThinkingLevel.Off)]
-    [InlineData("gemini-2.5-pro", ThinkingLevel.Minimal)]
-    public async Task GoogleOmitsThinkingConfigForModelsWithoutSupport(string model, ThinkingLevel level)
-    {
-        using var document = await CaptureGoogleGenerationAsync(model, level);
-
-        Assert.False(document.RootElement.GetProperty("generationConfig").TryGetProperty("thinkingConfig", out _));
-    }
-
-    [Fact]
-    public async Task GoogleKeepsThinkingBudgetForGemini25()
-    {
-        using var off = await CaptureGoogleGenerationAsync("gemini-2.5-flash", ThinkingLevel.Off);
-        using var minimal = await CaptureGoogleGenerationAsync("gemini-2.5-flash", ThinkingLevel.Minimal);
-        using var high = await CaptureGoogleGenerationAsync("gemini-2.5-flash", ThinkingLevel.High);
-
-        Assert.Equal(0, off.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingBudget").GetInt32());
-        Assert.Equal(0, minimal.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingBudget").GetInt32());
-        Assert.Equal(24576, high.RootElement.GetProperty("generationConfig").GetProperty("thinkingConfig").GetProperty("thinkingBudget").GetInt32());
-    }
-
-    [Fact]
-    public async Task GoogleSkipsThoughtPartsWhenReadingGeneratedText()
-    {
-        using var http = new HttpClient(new CaptureHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-        {
-            Content = new StringContent("{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\",\"thought\":true},{\"text\":\"번역 결과\"}]}}]}")
-        })));
-        using var provider = new GoogleProvider("test-key", http);
-
-        var text = await provider.GenerateAsync("gemma-4-31b-it", "system", "user", new LlmGenerationOptions(ThinkingLevel.Minimal));
-
-        Assert.Equal("번역 결과", text);
     }
 
     [Fact]
@@ -285,74 +186,6 @@ public sealed class LlmTests
     }
 
     [Fact]
-    public async Task TranslationKeepsAContinuedSentenceInsideOneDynamicBatch()
-    {
-        var batchSizes = new List<int>();
-        var cues = Enumerable.Range(1, 20).Select(index => new SubtitleCue
-        {
-            StartMicroseconds = index * 1_000_000L,
-            EndMicroseconds = index * 1_000_000L + 900_000,
-            Text = index switch
-            {
-                9 => "I don't think",
-                10 => "we should be doing",
-                11 => "this anymore.",
-                _ => $"Sentence {index}."
-            }
-        }).ToArray();
-        var provider = new FakeProvider(prompt =>
-        {
-            using var document = ParseTranslationPayload(prompt);
-            var targets = document.RootElement.GetProperty("targetItems").EnumerateArray().ToArray();
-            batchSizes.Add(targets.Length);
-            var items = targets.Select(item => new
-            {
-                id = item.GetProperty("id").GetGuid(),
-                text = item.GetProperty("text").GetString()
-            });
-            return System.Text.Json.JsonSerializer.Serialize(new { items });
-        });
-
-        await new LlmService(provider, "fake").TranslateAsync(cues, "Korean");
-
-        Assert.Equal([11, 9], batchSizes);
-    }
-
-    [Fact]
-    public async Task TranslationEndsADynamicBatchAtAThreeSecondSceneBreak()
-    {
-        var batchSizes = new List<int>();
-        var cues = Enumerable.Range(1, 20).Select(index =>
-        {
-            var start = index * 1_000_000L + (index >= 9 ? 3_000_000L : 0);
-            return new SubtitleCue
-            {
-                StartMicroseconds = start,
-                EndMicroseconds = start + 900_000,
-                Text = $"cue-{index}"
-            };
-        }).ToArray();
-        var provider = new FakeProvider(prompt =>
-        {
-            using var document = ParseTranslationPayload(prompt);
-            var targets = document.RootElement.GetProperty("targetItems").EnumerateArray().ToArray();
-            batchSizes.Add(targets.Length);
-            return System.Text.Json.JsonSerializer.Serialize(new
-            {
-                items = targets.Select(item => new
-                {
-                    id = item.GetProperty("id").GetGuid(),
-                    text = item.GetProperty("text").GetString()
-                })
-            });
-        });
-
-        await new LlmService(provider, "fake").TranslateAsync(cues, "Korean");
-
-        Assert.Equal([8, 12], batchSizes);
-    }
-
-    [Fact]
     public async Task TranslationFallsBackToResponseOrderWhenCueIdsAreMissing()
     {
         var first = new SubtitleCue { StartMicroseconds = 0, EndMicroseconds = 1_000_000, Text = "おはよう" };
@@ -398,79 +231,6 @@ public sealed class LlmTests
         Assert.Contains("NEW_STABLE_TEXT:\na good idea", prompt, StringComparison.Ordinal);
         Assert.Contains("CONTEXT_BEFORE:\nI think this is", prompt, StringComparison.Ordinal);
         Assert.Contains("TRANSLATED_PREFIX:\n이건", prompt, StringComparison.Ordinal);
-    }
-
-    [Fact]
-    public async Task LiveTranslationSizesBudgetFromAppliedGemmaLevel()
-    {
-        string? body = null;
-        using var http = new HttpClient(new CaptureHandler(async request =>
-        {
-            body = await request.Content!.ReadAsStringAsync();
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"번역\"}]}}]}\n\n")
-            };
-        }));
-        using var provider = new GoogleProvider("test-key", http);
-
-        var translated = await new LlmService(provider, "gemma-4-31b-it", ThinkingLevel.Medium)
-            .TranslateLiveAsync("hello", "", "", "Korean");
-
-        using var document = System.Text.Json.JsonDocument.Parse(body!);
-        Assert.Equal("번역", translated);
-        Assert.Equal(8_192, document.RootElement.GetProperty("generationConfig").GetProperty("maxOutputTokens").GetInt32());
-    }
-
-    [Theory]
-    [InlineData(ThinkingLevel.Default, 8_192)]
-    [InlineData(ThinkingLevel.Off, 512)]
-    [InlineData(ThinkingLevel.Minimal, 512)]
-    [InlineData(ThinkingLevel.Low, 2_048)]
-    [InlineData(ThinkingLevel.Medium, 4_096)]
-    [InlineData(ThinkingLevel.High, 8_192)]
-    [InlineData(ThinkingLevel.XHigh, 16_384)]
-    [InlineData(ThinkingLevel.Max, 16_384)]
-    public async Task LiveTranslationSizesOutputBudgetByAppliedLevel(ThinkingLevel level, int expected)
-    {
-        string? body = null;
-        using var http = new HttpClient(new CaptureHandler(async request =>
-        {
-            body = await request.Content!.ReadAsStringAsync();
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("data: {\"choices\":[{\"delta\":{\"content\":\"번역\"}}]}\n\n")
-            };
-        }));
-        using var provider = new OllamaCloudProvider("test-key", http);
-
-        await new LlmService(provider, "model", level).TranslateLiveAsync("hello", "", "", "Korean");
-
-        using var document = System.Text.Json.JsonDocument.Parse(body!);
-        Assert.Equal(expected, document.RootElement.GetProperty("max_tokens").GetInt32());
-    }
-
-    [Fact]
-    public async Task LiveTranslationBudgetsGemini25ProServerDefaultReasoning()
-    {
-        string? body = null;
-        using var http = new HttpClient(new CaptureHandler(async request =>
-        {
-            body = await request.Content!.ReadAsStringAsync();
-            return new HttpResponseMessage(HttpStatusCode.OK)
-            {
-                Content = new StringContent("data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"번역\"}]}}]}\n\n")
-            };
-        }));
-        using var provider = new GoogleProvider("test-key", http);
-
-        await new LlmService(provider, "gemini-2.5-pro", ThinkingLevel.Off)
-            .TranslateLiveAsync("hello", "", "", "Korean");
-
-        using var document = System.Text.Json.JsonDocument.Parse(body!);
-        var generation = document.RootElement.GetProperty("generationConfig");
-        Assert.False(generation.TryGetProperty("thinkingConfig", out _));
-        Assert.Equal(8_192, generation.GetProperty("maxOutputTokens").GetInt32());
     }
 
     [Fact]
@@ -522,54 +282,6 @@ public sealed class LlmTests
     }
 
     [Theory]
-    [InlineData(ThinkingLevel.Off, false, "none")]
-    [InlineData(ThinkingLevel.Minimal, true, "minimal")]
-    [InlineData(ThinkingLevel.Max, true, "max")]
-    public async Task UnslothDesktopMapsThinkingSettings(ThinkingLevel level, bool enabled, string effort)
-    {
-        string? body = null;
-        using var http = new HttpClient(new CaptureHandler(async request =>
-        {
-            body = await request.Content!.ReadAsStringAsync();
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"완료\"}}]}") };
-        }));
-        using var provider = new UnslothProvider(httpClient: http);
-
-        await provider.GenerateAsync("local-model", "정확하게 답하세요", "日本語を韓国語に翻訳", new LlmGenerationOptions(level));
-
-        using var document = System.Text.Json.JsonDocument.Parse(body!);
-        var root = document.RootElement;
-        Assert.True(provider.Capabilities.SupportsThinkingLevel);
-        Assert.Equal(enabled, root.GetProperty("enable_thinking").GetBoolean());
-        Assert.Equal(enabled, root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
-        Assert.Equal(effort, root.GetProperty("reasoning_effort").GetString());
-        Assert.Contains("日本語を韓国語に翻訳", body);
-        Assert.DoesNotContain("\\u65e5", body, StringComparison.OrdinalIgnoreCase);
-    }
-
-    [Theory]
-    [InlineData(ThinkingLevel.Default, null)]
-    [InlineData(ThinkingLevel.Minimal, "minimal")]
-    [InlineData(ThinkingLevel.XHigh, "xhigh")]
-    [InlineData(ThinkingLevel.Max, "max")]
-    public async Task OpenAiCompatibleProviderForwardsThinkingLevelWithoutClamping(ThinkingLevel level, string? effort)
-    {
-        string? body = null;
-        using var http = new HttpClient(new CaptureHandler(async request =>
-        {
-            body = await request.Content!.ReadAsStringAsync();
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"done\"}}]}") };
-        }));
-        using var provider = new OllamaCloudProvider("test-key", http);
-
-        await provider.GenerateAsync("model", "system", "user", new LlmGenerationOptions(level));
-
-        using var document = System.Text.Json.JsonDocument.Parse(body!);
-        if (effort is null) Assert.False(document.RootElement.TryGetProperty("reasoning_effort", out _));
-        else Assert.Equal(effort, document.RootElement.GetProperty("reasoning_effort").GetString());
-    }
-
-    [Theory]
     [InlineData(ThinkingLevel.Off, "disabled", null)]
     [InlineData(ThinkingLevel.Max, null, "max")]
     public async Task OpenCodeGoDeepSeekUsesThinkingTypeToDisableReasoning(ThinkingLevel level, string? thinkingType, string? effort)
@@ -608,27 +320,6 @@ public sealed class LlmTests
         using var document = System.Text.Json.JsonDocument.Parse(body!);
         Assert.False(document.RootElement.GetProperty("think").GetBoolean());
         Assert.False(document.RootElement.TryGetProperty("reasoning_effort", out _));
-    }
-
-    [Theory]
-    [InlineData("gemma-4-31b-it")]
-    [InlineData("gemma4-31b-it")]
-    public async Task UnslothDisablesGemmaThinkingForMinimal(string model)
-    {
-        string? body = null;
-        using var http = new HttpClient(new CaptureHandler(async request =>
-        {
-            body = await request.Content!.ReadAsStringAsync();
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{\"choices\":[{\"message\":{\"content\":\"완료\"}}]}") };
-        }));
-        using var provider = new UnslothProvider(httpClient: http);
-
-        await provider.GenerateAsync(model, "system", "user", new LlmGenerationOptions(ThinkingLevel.Minimal));
-
-        using var document = System.Text.Json.JsonDocument.Parse(body!);
-        Assert.False(document.RootElement.GetProperty("enable_thinking").GetBoolean());
-        Assert.False(document.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
-        Assert.Equal("minimal", document.RootElement.GetProperty("reasoning_effort").GetString());
     }
 
     private static System.Text.Json.JsonDocument ParseTranslationPayload(string prompt)

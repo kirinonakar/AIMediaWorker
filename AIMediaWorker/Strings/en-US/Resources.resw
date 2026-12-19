@@ -283,4 +283,9 @@ Trust this certificate and connect?</value></data>
   <data name="GeminiLiveDisconnectedMessage"><value>The live translation session closed. Start captions again to reconnect.</value></data><data name="StatusGeminiLiveStreaming"><value>Streaming live captions with Gemini 4 Live Translate…</value></data>
   <data name="HyMtContextSetting.Content"><value>Use previous subtitles for Hy-MT3 (experimental)</value></data>
   <data name="StatusAiCancelling"><value>Cancelling. Waiting for the current task to finish…</value></data>
+  <data name="RecoveryTitle"><value>Recover subtitles</value></data>
+  <data name="RecoveryPrompt"><value>Restore {1} cues saved at {0}? The editing copy will open instead of any launch file.</value></data>
+  <data name="RecoveryRestore"><value>Restore</value></data>
+  <data name="RecoveryError"><value>Subtitle recovery error — {0}</value></data>
+  <data name="OverwriteBilingualPrompt"><value>Save to these paths and replace existing files?&#10;Translation — {0}&#10;Original — {1}</value></data>
 </root>

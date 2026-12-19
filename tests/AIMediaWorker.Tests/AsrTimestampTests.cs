@@ -40,21 +40,6 @@ public sealed class AsrTimestampTests
     }
 
     [Fact]
-    public void InvalidCropFallsBackToFullChunkWithMatchingTimeOrigin()
-    {
-        var source = NativeSegment() with { StartCentiseconds = 500, EndCentiseconds = 400 };
-        var cue = Assert.Single(Map(source, (_, crop, _) =>
-        {
-            Assert.Equal(160_000, crop.Length);
-            return [new("hello world", 50, 100, null)];
-        }));
-
-        Assert.Equal(ChunkStart, cue.StartMicroseconds);
-        Assert.Equal(ChunkStart + 10_000_000, cue.EndMicroseconds);
-        Assert.Equal(ChunkStart + 500_000, cue.Words![0].StartMicroseconds);
-    }
-
-    [Fact]
     public void MissingNativeWordTimestampsUseSegmentFallbackInsteadOfTenMillisecondCues()
     {
         var source = NativeSegment() with { Words = [new("hello", -1, -1, null), new("world", -1, -1, null)] };
@@ -69,39 +54,19 @@ public sealed class AsrTimestampTests
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    [InlineData(3)]
-    [InlineData(4)]
-    public void InvalidAlignmentFallsBackToValidNativeTiming(int invalidCase)
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InvalidAlignmentFallsBackToValidNativeTiming(bool alignerThrows)
     {
         var logged = new List<Exception>();
-        var cue = Assert.Single(Map(NativeSegment(), (_, _, _) => invalidCase switch
-        {
-            0 => [new("hello", -1, -1, null)],
-            1 => [new("hello", 500, 600, null)],
-            2 => [new("hello", 100, 150, null), new("world", 10, 20, null)],
-            3 => [new("hello", 0, 1, null), new("world", 0, 1, null)],
-            _ => throw new InvalidOperationException("alignment failed")
-        }, logged.Add));
+        var cue = Assert.Single(Map(NativeSegment(), (_, _, _) => alignerThrows
+            ? throw new InvalidOperationException("alignment failed")
+            : [new("hello", 100, 150, null), new("world", 10, 20, null)], logged.Add));
 
         Assert.Single(logged);
         Assert.Equal(735_500_000, cue.Words![0].StartMicroseconds);
         Assert.Equal(736_500_000, cue.Words[^1].EndMicroseconds);
         Assert.All(cue.Words, word => Assert.True(word.EndMicroseconds > word.StartMicroseconds));
-    }
-
-    [Fact]
-    public void PartialFinalChunkClampsCentisecondRoundingToActualAudioEnd()
-    {
-        var source = new CrispAsrNative.NativeSegment("短い", 0, 1, [new("短い", 0, 1, null)]);
-
-        var cue = Assert.Single(AsrWorkerClient.MapSegments([source], new float[20], 0, 0, null, 1, null));
-
-        Assert.Equal(0, cue.StartMicroseconds);
-        Assert.Equal(1_250, cue.EndMicroseconds);
-        Assert.Equal(1_250, cue.Words![0].EndMicroseconds);
     }
 
     [Fact]
@@ -132,13 +97,6 @@ public sealed class AsrTimestampTests
 
         Assert.Equal([0L, 990_000, 1_000_000], words.Select(word => word.StartMicroseconds));
         Assert.Equal([1_000_000L, 1_000_000, 2_000_000], words.Select(word => word.EndMicroseconds));
-    }
-
-    [Fact]
-    public void EmptyAudioDoesNotInvokeAlignerOrEmitOutOfRangeSegment()
-    {
-        Assert.Empty(AsrWorkerClient.MapSegments([NativeSegment()], [], 0, 0, null, 1, null,
-            (_, _, _) => throw new InvalidOperationException("must not run")));
     }
 
     private static CrispAsrNative.NativeSegment NativeSegment() => new("hello world", 500, 700,

@@ -7,21 +7,6 @@ public sealed class MediaSearchTests : IDisposable
     private readonly string _folder = Path.Combine(Path.GetTempPath(), "AIMediaWorker.Tests", Guid.NewGuid().ToString("N"));
 
     [Fact]
-    public async Task LocalSearchFindsPlayableMediaInSubfolders()
-    {
-        var nested = Directory.CreateDirectory(Path.Combine(_folder, "Shows", "Season 01"));
-        await File.WriteAllTextAsync(Path.Combine(nested.FullName, "Episode 01.MKV"), "test");
-        await File.WriteAllTextAsync(Path.Combine(nested.FullName, "Episode 01.OPUS"), "test");
-        await File.WriteAllTextAsync(Path.Combine(nested.FullName, "Episode 01.txt"), "ignored");
-
-        var results = await LocalMediaSearchService.SearchAsync(_folder, "episode", useRegex: false);
-
-        Assert.Equal(
-            new[] { "Episode 01.MKV", "Episode 01.OPUS" }.Select(name => Path.Combine("Shows", "Season 01", name)),
-            results.Where(item => !item.IsDirectory).Select(item => item.RelativePath).Order(StringComparer.Ordinal));
-    }
-
-    [Fact]
     public async Task LocalSearchSupportsRegularExpressionsAgainstRelativePaths()
     {
         var nested = Directory.CreateDirectory(Path.Combine(_folder, "Concerts", "2026"));

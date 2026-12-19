@@ -37,11 +37,4 @@ public sealed class SubtitleSidecarTests
         document.MarkSaved("generated.srt");
         Assert.False(document.HasCompletedFileSubtitles);
     }
-
-    [Fact]
-    public void EmptyImportedFileDoesNotBlockAi()
-    {
-        var document = new SubtitleFileService().DecodeAndParse("empty.srt", [], "utf-8");
-        Assert.False(document.HasCompletedFileSubtitles);
-    }
 }

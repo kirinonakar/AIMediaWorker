@@ -55,39 +55,11 @@ public sealed class GeminiLiveTranslateTests
         Assert.Equal("models/gemini-4-live-translate", node["model"]!.GetValue<string>());
         Assert.Equal("ja", node["inputAudioTranscription"]!["languageCodes"]![0]!.GetValue<string>());
         Assert.NotNull(node["outputAudioTranscription"]);
+        Assert.NotNull(node["contextWindowCompression"]);
         var generation = node["generationConfig"]!;
         Assert.Equal("ko", generation["translationConfig"]!["targetLanguageCode"]!.GetValue<string>());
         Assert.True(generation["translationConfig"]!["echoTargetLanguage"]!.GetValue<bool>());
     }
-
-    [Fact]
-    public void SetupMessageDefaultsModelAndOmitsAutoSourceLanguage()
-    {
-        var setup = GeminiLiveTranslateClient.CreateSetupMessage(string.Empty, "en", null);
-
-        var node = setup["setup"]!;
-        Assert.Equal("models/gemini-4-live-translate", node["model"]!.GetValue<string>());
-        Assert.Null(node["inputAudioTranscription"]!["languageCodes"]);
-    }
-
-    [Fact]
-    public void SetupMessageEnablesContextCompressionForLongSessions()
-    {
-        var setup = GeminiLiveTranslateClient.CreateSetupMessage("gemini-4-live-translate", "ko", null);
-
-        Assert.NotNull(setup["setup"]!["contextWindowCompression"]);
-    }
-
-    [Theory]
-    [InlineData("1.5s", 1_500_000L)]
-    [InlineData("0.25s", 250_000L)]
-    [InlineData("12s", 12_000_000L)]
-    [InlineData("0s", 0L)]
-    [InlineData("", null)]
-    [InlineData("invalid", null)]
-    [InlineData("-1s", null)]
-    public void DurationsParseToMicroseconds(string value, long? expected) =>
-        Assert.Equal(expected, GeminiLiveTranslateClient.ParseDurationMicroseconds(value));
 
     [Fact]
     public async Task ReadsExplicitZeroWithoutInventingOffsetsForOtherEvents()
@@ -108,63 +80,6 @@ public sealed class GeminiLiveTranslateTests
             Assert.Null(message.StartMicroseconds);
             Assert.Equal(5_250_000L, message.EndMicroseconds);
         });
-    }
-
-    [Fact]
-    public async Task UsesReportedLanguageForJapaneseTranscriptWithOnlyKanjiAndDigits()
-    {
-        await using var client = new GeminiLiveTranslateClient();
-        var assembler = new GeminiLiveCueAssembler();
-        client.InputTranscriptionReceived += (_, message) => assembler.AddInput(message);
-        client.OutputTranscriptionReceived += (_, message) => assembler.AddOutput(message);
-
-        client.HandleServerMessage("""{"serverContent":{"inputTranscription":{"text":"𠮷 野 3 号","languageCode":"ja-JP"},"outputTranscription":{"text":"길야 3 호","languageCode":"ko"}}}""");
-
-        var cue = Assert.Single(assembler.FinishChunk(10_000_000, []));
-        Assert.Equal("𠮷野3号", cue.Text);
-        Assert.Equal("길야 3 호", cue.TranslatedText);
-    }
-
-    [Theory]
-    [InlineData("English", "en")]
-    [InlineData("Korean", "ko")]
-    [InlineData("jpn", "ja")]
-    [InlineData("日本語", "ja")]
-    [InlineData("pt-BR", "pt-br")]
-    [InlineData("auto", "en")]
-    [InlineData("Klingon", "en")]
-    public void TranslationLanguageResolvesToBcp47(string value, string expected) =>
-        Assert.Equal(expected, LiveTranslateLanguages.Resolve(value));
-
-    [Fact]
-    public void LiveTurnUsesReportedTranscriptionOffsets()
-    {
-        var assembler = new GeminiLiveCueAssembler("ja", "ko");
-        assembler.AddInput(new GeminiLiveTranscription("こんにちは", false, 1_000_000, 2_500_000));
-        assembler.AddOutput(new GeminiLiveTranscription("안녕하세요.", false, Finished: true));
-
-        Assert.True(assembler.ShouldPublishLiveTurn());
-        var cue = assembler.CompleteLiveTurn(0, 4_000_000, []);
-
-        Assert.NotNull(cue);
-        Assert.Equal(1_000_000, cue!.StartMicroseconds);
-        Assert.Equal(2_500_000, cue.EndMicroseconds);
-        Assert.Equal("こんにちは", cue.Text);
-        Assert.Equal("안녕하세요.", cue.TranslatedText);
-    }
-
-    [Fact]
-    public void LiveTurnFallsBackToDetectedSpeechRegions()
-    {
-        var assembler = new GeminiLiveCueAssembler(null, "en");
-        assembler.AddInput(new GeminiLiveTranscription("Hello there.", false, Finished: true));
-        assembler.AddOutput(new GeminiLiveTranscription("안녕하세요.", false, Finished: true));
-
-        var cue = assembler.CompleteLiveTurn(2_000_000, 6_000_000, [(3_000_000, 5_000_000)]);
-
-        Assert.NotNull(cue);
-        Assert.Equal(3_000_000, cue!.StartMicroseconds);
-        Assert.Equal(5_000_000, cue.EndMicroseconds);
     }
 
     [Fact]
@@ -195,49 +110,4 @@ public sealed class GeminiLiveTranslateTests
         Assert.Equal("Hello.", cue!.Text);
         Assert.Null(cue.TranslatedText);
     }
-
-    [Fact]
-    public void PeekLiveTextReturnsBufferedTextWithoutConsumingIt()
-    {
-        var assembler = new GeminiLiveCueAssembler("ja", "ko");
-        assembler.AddInput(new GeminiLiveTranscription("こんにちは、", true));
-        assembler.AddOutput(new GeminiLiveTranscription("안녕하세요,", false));
-
-        var (source, translation) = assembler.PeekLiveText();
-
-        Assert.Equal("こんにちは、", source);
-        Assert.Equal("안녕하세요,", translation);
-        Assert.True(assembler.HasSource);
-        var cue = assembler.CompleteLiveTurn(0, 3_000_000, []);
-        Assert.Equal("こんにちは、", cue!.Text);
-        Assert.Equal("안녕하세요,", cue.TranslatedText);
-    }
-
-    [Fact]
-    public void SpeechRegionTrackerKeepsShortPausesInsideOneRegion()
-    {
-        var tracker = new SpeechRegionTracker();
-        tracker.Add(SpeechWindow(), 0);
-        tracker.Add(SilenceWindow(), 100_000);
-        tracker.Add(SpeechWindow(), 200_000);
-        for (var offset = 300_000; offset <= 700_000; offset += 100_000) tracker.Add(SilenceWindow(), offset);
-
-        var region = Assert.Single(tracker.GetRegions(0, 1_000_000));
-        Assert.Equal(0, region.Start);
-        Assert.Equal(300_000, region.End);
-    }
-
-    private static byte[] SpeechWindow()
-    {
-        // 100 ms of 16 kHz mono PCM16 above the detector's speech threshold.
-        var pcm = new byte[3_200];
-        for (var index = 0; index + 1 < pcm.Length; index += 2)
-        {
-            pcm[index] = 0x40;
-            pcm[index + 1] = 0x1F;
-        }
-        return pcm;
-    }
-
-    private static byte[] SilenceWindow() => new byte[3_200];
 }

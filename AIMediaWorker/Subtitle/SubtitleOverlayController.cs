@@ -216,7 +216,7 @@ internal sealed class SubtitleOverlayController : IDisposable
             var displayMode = _displayMode() ?? SubtitleDisplayMode.Original;
             var cues = track.Cues
                 .Select(cue => new AssCueSnapshot(cue.Id, cue.StartMicroseconds, cue.EndMicroseconds,
-                    cue.GetDisplayText(displayMode), cue.Style, cue.Speaker))
+                    cue.GetDisplayText(displayMode), cue.Style, cue.Speaker, cue.AssFields))
                 .OrderBy(cue => cue.StartMicroseconds)
                 .ToArray();
             var content = await Task.Run(

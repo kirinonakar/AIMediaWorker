@@ -53,10 +53,12 @@ public sealed class SubtitleCue : INotifyPropertyChanged
 
     public bool HasDistinctTranslation => !string.IsNullOrWhiteSpace(TranslatedText) &&
         !string.Equals(Text, TranslatedText, StringComparison.Ordinal);
+    public Dictionary<string, string>? AssFields { get; init; }
     public string? Style { get => _style; set => Set(ref _style, value); }
     public string? Speaker { get => _speaker; set => Set(ref _speaker, value); }
     public double? Confidence { get => _confidence; set => Set(ref _confidence, value); }
     public SubtitleCueSource Source { get; set; } = SubtitleCueSource.Imported;
+    [System.Text.Json.Serialization.JsonIgnore]
     public long DurationMicroseconds { get => EndMicroseconds - StartMicroseconds; set { if (value <= 0) throw new ArgumentOutOfRangeException(nameof(value)); EndMicroseconds = checked(StartMicroseconds + value); } }
 
     public string GetDisplayText(SubtitleDisplayMode mode) => mode switch
@@ -78,6 +80,7 @@ public sealed class SubtitleCue : INotifyPropertyChanged
         EndMicroseconds = EndMicroseconds,
         Text = Text,
         TranslatedText = TranslatedText,
+        AssFields = AssFields is null ? null : new(AssFields, StringComparer.OrdinalIgnoreCase),
         Style = Style,
         Speaker = Speaker,
         Confidence = Confidence,
@@ -90,11 +93,11 @@ public sealed class SubtitleCue : INotifyPropertyChanged
         if (EndMicroseconds <= StartMicroseconds) throw new InvalidDataException("Subtitle end time must be after its start time.");
     }
 
-    private void SetTime(ref long field, long value)
+    private void SetTime(ref long field, long value, [CallerMemberName] string? propertyName = null)
     {
         if (field == value) return;
         field = value;
-        OnPropertyChanged();
+        OnPropertyChanged(propertyName);
         OnPropertyChanged(nameof(DurationMicroseconds));
     }
 

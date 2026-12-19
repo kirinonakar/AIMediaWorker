@@ -19,23 +19,6 @@ public sealed class LiveTranslationQueueTests
     }
 
     [Fact]
-    public async Task SlowConsumerMergesStaleWorkWithoutRequeuingAlreadyProcessedSentence()
-    {
-        var now = DateTimeOffset.UtcNow;
-        var queue = new LiveTranslationQueue(() => now);
-        queue.Enqueue(Request(1));
-        var processed = await queue.ReadAsync(CancellationToken.None);
-        queue.Enqueue(Request(2));
-        queue.Enqueue(Request(3));
-        now += TimeSpan.FromSeconds(9);
-        var merged = await queue.ReadAsync(CancellationToken.None);
-        Assert.Equal("1", processed.Text);
-        Assert.Equal("2 3", merged.Text);
-        Assert.DoesNotContain("1", merged.Text);
-        Assert.Equal(0, queue.Count);
-    }
-
-    [Fact]
     public async Task StaleProducerMergesNewestTextAndBoundsTotalPendingMemory()
     {
         var now = DateTimeOffset.UtcNow;

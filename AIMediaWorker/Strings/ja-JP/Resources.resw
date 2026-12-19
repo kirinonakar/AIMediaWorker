@@ -283,4 +283,9 @@ SHA-256: {3}
   <data name="GeminiLiveDisconnectedMessage"><value>リアルタイム翻訳セッションが終了しました。字幕を再開すると再接続します。</value></data><data name="StatusGeminiLiveStreaming"><value>Gemini 4 Live Translate でリアルタイム字幕を配信中…</value></data>
   <data name="HyMtContextSetting.Content"><value>Hy-MT3 で直前の字幕を参照（試験機能）</value></data>
   <data name="StatusAiCancelling"><value>キャンセル中です。現在の処理の終了を待っています…</value></data>
+  <data name="RecoveryTitle"><value>字幕の復元</value></data>
+  <data name="RecoveryPrompt"><value>{0} に自動保存した字幕 {1} 件を復元しますか？起動時に指定したファイルの代わりに編集用コピーを開きます。</value></data>
+  <data name="RecoveryRestore"><value>復元</value></data>
+  <data name="RecoveryError"><value>字幕の復元ファイルの処理に失敗しました — {0}</value></data>
+  <data name="OverwriteBilingualPrompt"><value>次の場所に保存して既存のファイルを上書きしますか？&#10;翻訳 — {0}&#10;原文 — {1}</value></data>
 </root>

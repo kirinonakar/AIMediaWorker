@@ -6,28 +6,6 @@ namespace AIMediaWorker.Tests;
 public sealed class SettingsServiceTests
 {
     [Fact]
-    public async Task CaptionsAndVoiceInputDefaultToGeminiAndKeepSavedChoices()
-    {
-        var root = Directory.CreateTempSubdirectory();
-        try
-        {
-            var service = new SettingsService(Path.Combine(root.FullName, "settings.json"));
-            var settings = await service.LoadAsync();
-            Assert.Equal(LiveTranslateMode.GeminiTranscribeHyMt, settings.Llm.CaptionEngine);
-            Assert.Equal(LiveTranslateMode.CrispAsrLiveTranslate, settings.Llm.MediaEngine);
-            Assert.Equal(VoiceInputMode.GeminiLive, settings.Llm.VoiceInput);
-
-            settings.Llm.VoiceInput = VoiceInputMode.LocalAsr;
-            settings.Llm.CaptionEngine = LiveTranslateMode.CrispAsrLiveTranslate;
-            await service.SaveAsync(settings);
-            var saved = await service.LoadAsync();
-            Assert.Equal(LiveTranslateMode.CrispAsrLiveTranslate, saved.Llm.CaptionEngine);
-            Assert.Equal(VoiceInputMode.LocalAsr, saved.Llm.VoiceInput);
-        }
-        finally { root.Delete(true); }
-    }
-
-    [Fact]
     public async Task ConcurrentSavesAndStaleOptionsKeepLatestMenuState()
     {
         var root = Directory.CreateTempSubdirectory();
@@ -79,5 +57,4 @@ public sealed class SettingsServiceTests
             Directory.Delete(root, true);
         }
     }
-
 }

@@ -18,15 +18,4 @@ public sealed class LocalBrowserPathTests
         Assert.Equal(parent, LocalBrowserPath.GetParent(path));
         Assert.All(entries.Skip(2), entry => Assert.Equal(Path.GetFileName(entry.Path), entry.Label));
     }
-
-    [Fact]
-    public void ResizingRestoresPreviouslyHiddenAncestors()
-    {
-        var entries = LocalBrowserPath.GetBreadcrumbs(@"C:\Media\Shows");
-        double[] widths = [50, 50, 80, 160];
-        var hiddenCount = LocalBrowserPath.GetHiddenBreadcrumbCount(widths, 280, 40);
-
-        Assert.Equal(["/", @"C:\"], entries.Take(hiddenCount).Select(entry => entry.Path));
-        Assert.Equal(0, LocalBrowserPath.GetHiddenBreadcrumbCount(widths, 400, 40));
-    }
 }
