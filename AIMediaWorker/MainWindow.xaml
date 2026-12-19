@@ -157,6 +157,10 @@
             <MenuBarItem x:Uid="AiMenu" Title="AI">
                 <MenuFlyoutItem x:Uid="BatchSubtitles" Text="Batch subtitles…" Click="OnBatchSubtitlesClick" />
                 <MenuFlyoutSeparator />
+                <ToggleMenuFlyoutItem x:Uid="SubtitleVisibility" Text="Show subtitles"
+                                      IsChecked="{x:Bind SubtitleVisibilityMenuItem.IsChecked, Mode=TwoWay}"
+                                      KeyboardAcceleratorTextOverride="{x:Bind SubtitleVisibilityMenuItem.KeyboardAcceleratorTextOverride, Mode=OneWay}"
+                                      Click="OnToggleSubtitleVisibilityClick" />
                 <ToggleMenuFlyoutItem x:Uid="GenerateSubtitles" x:Name="GenerateSubtitlesMenuItem" Text="Generate subtitles" Click="OnGenerateSubtitleClick" />
                 <ToggleMenuFlyoutItem x:Uid="Translate" x:Name="TranslateMenuItem" Text="Translate" Click="OnTranslateClick" />
                 <MenuFlyoutItem x:Uid="Summarize" Text="Summarize…" Click="OnSummarizeClick" /><MenuFlyoutSeparator />
