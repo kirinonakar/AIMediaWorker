@@ -30,9 +30,6 @@ public sealed class NativeVideoHost : IDisposable
     private nint _originalWindowProcedure;
     private WindowProcedure? _windowProcedure;
     private bool _disposed;
-    private bool _visible = true;
-    private bool _mediaVisible = true;
-    private bool _dialogVisible = true;
     private bool _cursorHidden;
     private (int X, int Y, int Width, int Height)? _lastBounds;
 
@@ -45,7 +42,6 @@ public sealed class NativeVideoHost : IDisposable
     }
 
     public nint Handle => _handle;
-    public bool IsVisible => _visible;
     public event EventHandler<FilesDroppedEventArgs>? FilesDropped;
     public event EventHandler? Clicked;
     public event EventHandler? DoubleClicked;
@@ -74,26 +70,12 @@ public sealed class NativeVideoHost : IDisposable
         return _handle;
     }
 
-    public void SetVisible(bool visible)
-    {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        _dialogVisible = visible;
-        ApplyVisibility();
-    }
-
     public void SetMediaVisible(bool visible)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _mediaVisible = visible;
-        ApplyVisibility();
-    }
-
-    private void ApplyVisibility()
-    {
-        _visible = _mediaVisible && _dialogVisible;
         if (_handle == 0) return;
-        ShowWindow(_handle, _visible ? 4 : 0); // SW_SHOWNOACTIVATE / SW_HIDE
-        if (_visible) UpdateBounds();
+        ShowWindow(_handle, visible ? 4 : 0); // SW_SHOWNOACTIVATE / SW_HIDE
+        if (visible) UpdateBounds();
     }
 
     public void SetCursorHidden(bool hidden)

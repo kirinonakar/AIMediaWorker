@@ -1,5 +1,4 @@
 using AIMediaWorker.Localization;
-using AIMediaWorker.Playback;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -9,38 +8,33 @@ namespace AIMediaWorker.Views;
 internal sealed class WindowDialogService
 {
     private readonly FrameworkElement _root;
-    private readonly Func<NativeVideoHost?> _getVideoHost;
+    private readonly Window _owner;
     private readonly SemaphoreSlim _dialogLock = new(1, 1);
 
-    public WindowDialogService(FrameworkElement root, Func<NativeVideoHost?> getVideoHost)
+    public WindowDialogService(Window owner, FrameworkElement root)
     {
         _root = root;
-        _getVideoHost = getVideoHost;
+        _owner = owner;
     }
 
-    public ContentDialog Create(string title, object content, string primaryText) => Prepare(new ContentDialog
+    public ContentDialog Create(string title, object content, string primaryText) => new ContentDialog
     {
         Title = title,
         Content = content,
         PrimaryButtonText = primaryText,
         CloseButtonText = LocalizationService.Get("CancelButtonText"),
         DefaultButton = ContentDialogButton.Primary
-    });
+    };
 
     public async Task<ContentDialogResult> ShowAsync(ContentDialog dialog)
     {
-        Prepare(dialog);
         await _dialogLock.WaitAsync();
-        var videoHost = _getVideoHost();
-        var restoreVideo = videoHost?.IsVisible == true;
         try
         {
-            if (restoreVideo) videoHost!.SetVisible(false);
-            return await dialog.ShowAsync();
+            return await new ModalDialogWindow(_owner, _root.ActualTheme, dialog).ShowAsync();
         }
         finally
         {
-            if (restoreVideo) _getVideoHost()?.SetVisible(true);
             _dialogLock.Release();
         }
     }
@@ -51,11 +45,4 @@ internal sealed class WindowDialogService
         Content = new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap },
         CloseButtonText = LocalizationService.Get("OkButton")
     });
-
-    private ContentDialog Prepare(ContentDialog dialog)
-    {
-        dialog.XamlRoot ??= _root.XamlRoot;
-        dialog.RequestedTheme = _root.ActualTheme;
-        return dialog;
-    }
 }

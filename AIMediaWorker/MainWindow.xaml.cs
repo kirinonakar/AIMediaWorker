@@ -83,7 +83,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
             _ => ElementTheme.Default
         };
         StartupProfiler.Mark("xaml-ready");
-        _dialogs = new WindowDialogService(RootGrid, () => _videoHost);
+        _dialogs = new WindowDialogService(this, RootGrid);
         _aboutDialog = new AboutDialogService(_dialogs);
         _subtitleSession = new SubtitleSessionController(new SubtitleSessionHost(
             _windowHandle,
@@ -182,12 +182,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
                 _rightPanel.Show,
                 message => StatusText.Text = message,
                 ShowMessageAsync,
-                dialog =>
-                {
-                    dialog.XamlRoot ??= RootGrid.XamlRoot;
-                    dialog.RequestedTheme = RootGrid.ActualTheme;
-                    return ShowDialogAsync(dialog);
-                }));
+                ShowDialogAsync));
         _mediaNavigation.SubtitleDiscoveryCompleted += (_, _) =>
         {
             if (_playback.State == PlaybackState.Playing)
@@ -824,7 +819,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
         StatusText.Text = L("StatusCollectingDiagnostics");
         var snapshot = await new DiagnosticsService().CollectAsync(_playback, _aiWorkflow.AsrState, AsrRuntimePaths.GetCrispAsrRuntimeDirectory(_settings.Asr.CrispAsrRuntimeDirectory), _settings.Asr.ModelPath, _settings.Asr.AlignerPath);
         var output = new TextBox { Text = snapshot.ToString(), IsReadOnly = true, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinWidth = 650, MinHeight = 420, FontFamily = new FontFamily("Consolas") };
-        await ShowDialogAsync(new ContentDialog { XamlRoot = RootGrid.XamlRoot, RequestedTheme = RootGrid.ActualTheme, Title = L("DiagnosticsTitle"), Content = output, CloseButtonText = L("CloseButton") });
+        await ShowDialogAsync(new ContentDialog { Title = L("DiagnosticsTitle"), Content = output, CloseButtonText = L("CloseButton") });
         StatusText.Text = L("ReadyText");
     }
     private async void OnBatchSubtitlesClick(object sender, RoutedEventArgs e)
@@ -1179,12 +1174,7 @@ public sealed partial class MainWindow : Window, IAiWorkflowHost
     }
     Task<ContentDialogResult> IAiWorkflowHost.ShowDialogAsync(string title, object content, string primaryText) =>
         ShowDialogAsync(CreateDialog(title, content, primaryText));
-    Task<ContentDialogResult> IAiWorkflowHost.ShowDialogAsync(ContentDialog dialog)
-    {
-        dialog.XamlRoot ??= RootGrid.XamlRoot;
-        dialog.RequestedTheme = RootGrid.ActualTheme;
-        return ShowDialogAsync(dialog);
-    }
+    Task<ContentDialogResult> IAiWorkflowHost.ShowDialogAsync(ContentDialog dialog) => ShowDialogAsync(dialog);
     Task IAiWorkflowHost.ShowMessageAsync(string title, string message) => ShowMessageAsync(title, message);
 
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool ShowWindow(nint window, int command);
